@@ -16,9 +16,6 @@ public struct UninstallView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             header
-            if !model.appUnreadable.isEmpty {
-                unreadableBanner
-            }
             HStack(alignment: .top, spacing: 16) {
                 appListCard
                     .frame(width: 268)
@@ -96,31 +93,8 @@ public struct UninstallView: View {
         .padding(.horizontal, 2)
     }
 
-    private var unreadableBanner: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "lock.trianglebadge.exclamationmark")
-                .font(.system(size: 11))
-                .foregroundStyle(palette.amber)
-            Text(String(format: model.t("uninstall.unreadable"), model.appUnreadable.count))
-                .font(.system(size: 11.5))
-                .foregroundStyle(palette.amber)
-            Spacer(minLength: 6)
-            Button {
-                model.openSystemSettingsFullDiskAccess()
-            } label: { Text(model.t("uninstall.unreadableBtn")) }
-                .buttonStyle(OrbitButtonStyle(kind: .small, palette: palette))
-                .fixedSize()
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.amber.opacity(0.08)))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.amber.opacity(0.26), lineWidth: 1))
-    }
-
-    // MARK: Left list
-
     private var appListCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             OrbitSearchField(placeholder: model.t("uninstall.searchApp"),
                              text: Binding(get: { model.appQuery }, set: { model.appQuery = $0 }),
                              palette: palette)
@@ -134,7 +108,7 @@ public struct UninstallView: View {
                 Spacer()
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 4) {
+                    LazyVStack(spacing: 2) {
                         ForEach(model.filteredApps) { app in
                             appRow(app)
                         }
@@ -143,7 +117,7 @@ public struct UninstallView: View {
                 .scrollIndicators(.visible)
             }
         }
-        .padding(12)
+        .padding(10)
         .frame(maxHeight: .infinity, alignment: .top)
         .glassCard(palette: palette, radius: OrbitMetrics.cardRadius, padding: 0)
         .overlay(alignment: .top) { EmptyView() }
@@ -154,12 +128,12 @@ public struct UninstallView: View {
         return Button {
             model.selectApp(app.id)
         } label: {
-            HStack(spacing: 10) {
-                AppIconBadge(app: app, size: 30)
-                VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 8) {
+                AppIconBadge(app: app, size: 24)
+                VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 5) {
                         Text(app.displayName)
-                            .font(.system(size: 12.5, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(app.isProtected ? palette.text3 : palette.text)
                             .lineLimit(1)
                         if app.isRunning {
@@ -167,7 +141,7 @@ public struct UninstallView: View {
                         }
                     }
                     Text(app.bundleID ?? app.bundleURL.lastPathComponent)
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 9.5))
                         .foregroundStyle(palette.text3)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -178,14 +152,14 @@ public struct UninstallView: View {
                         .font(.system(size: 10))
                         .foregroundStyle(palette.text3)
                 } else {
-                    VStack(alignment: .trailing, spacing: 2) {
+                    VStack(alignment: .trailing, spacing: 1) {
                         Text(ByteFormat.size(app.totalSize))
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(palette.text2)
                             .monospacedDigit()
                         if app.residueSize > 0 {
                             Text("+\(ByteFormat.size(app.residueSize))")
-                                .font(.system(size: 9.5))
+                                .font(.system(size: 9))
                                 .foregroundStyle(palette.violet)
                                 .monospacedDigit()
                         }
@@ -193,7 +167,7 @@ public struct UninstallView: View {
                 }
             }
             .padding(.horizontal, 8)
-            .padding(.vertical, 7)
+            .padding(.vertical, 3)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(selected ? palette.violet.opacity(0.16) : Color.clear)

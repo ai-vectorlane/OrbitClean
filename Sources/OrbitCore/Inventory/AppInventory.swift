@@ -36,6 +36,16 @@ public actor AppInventory {
         for root in roots {
             guard FileUtil.isDirectory(URL(fileURLWithPath: root)) else { continue }
             let baseDepth = URL(fileURLWithPath: root).pathComponents.count
+            // Top-level entries first: URL-based enumeration drops symlinked bundles such as
+            // /Applications/Safari.app -> /System/..., which made the list look incomplete.
+            let topNames = (try? FileUtil.fm.contentsOfDirectory(atPath: root)) ?? []
+            for name in topNames where name.lowercased().hasSuffix(".app") {
+                let standard = URL(fileURLWithPath: root + "/" + name).standardizedFileURL
+                let std = standard.path
+                if seenPaths.contains(std) { continue }
+                seenPaths.insert(std)
+                urls.append(URL(fileURLWithPath: root + "/" + name))
+            }
             guard let en = FileUtil.fm.enumerator(at: URL(fileURLWithPath: root),
                                                   includingPropertiesForKeys: [.isDirectoryKey, .contentAccessDateKey],
                                                   options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
@@ -63,9 +73,12 @@ public actor AppInventory {
             }
         }
         let apps = box.results.compactMap { $0 }
-        progress?(AppScanProgress(phase: "done", inspected: count, found: apps.count))
-        CoreTrace.log("inventory inner done inspected=\(count) apps=\(apps.count)")
-        return apps.sorted { $0.bundleSize > $1.bundleSize }
+        // OrbitClean itself is never removable and should not occupy a row in the uninstall list.
+        let selfPath = Bundle.main.bundleURL.standardizedFileURL.path
+        let visible = apps.filter { $0.bundleURL.standardizedFileURL.path != selfPath }
+        progress?(AppScanProgress(phase: "done", inspected: count, found: visible.count))
+        CoreTrace.log("inventory inner done inspected=\(count) apps=\(visible.count)")
+        return visible.sorted { $0.bundleSize > $1.bundleSize }
     }
 
     nonisolated private func makeRecord(url: URL, receiptIDs: Set<String>, running: Set<String>, index: Int) -> AppRecord? {
