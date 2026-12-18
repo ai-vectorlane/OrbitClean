@@ -89,6 +89,9 @@ public struct UninstallView: View {
             .fixedSize()
             .accessibilityLabel("\(model.t("sort.label")): \(model.t("sort.\(model.appSort.rawValue)"))")
             Spacer(minLength: 0)
+            Text(model.tf("uninstall.appCount", model.filteredApps.count))
+                .font(.system(size: 10.5))
+                .foregroundStyle(palette.text3)
         }
         .padding(.horizontal, 2)
     }
@@ -137,7 +140,7 @@ public struct UninstallView: View {
                         }
                     }
                 }
-                .scrollIndicators(.hidden)
+                .scrollIndicators(.visible)
             }
         }
         .padding(12)
@@ -562,12 +565,22 @@ public struct UninstallView: View {
     }
 
     private var lowZone: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(model.t("uninstall.lowHead"))
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(palette.amber)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 6)
+        let selectable = lowItems.contains { !$0.isDenied && !$0.isShared }
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text(model.t("uninstall.lowHead"))
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(palette.amber)
+                Spacer(minLength: 6)
+                Button {
+                    model.selectLowConfidencePlanItems()
+                } label: { Text(model.t("uninstall.lowSelectAll")) }
+                    .buttonStyle(OrbitButtonStyle(kind: .small, palette: palette))
+                    .disabled(!selectable)
+                    .opacity(selectable ? 1 : 0.5)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
             ForEach(lowItems) { item in
                 itemRow(item)
             }

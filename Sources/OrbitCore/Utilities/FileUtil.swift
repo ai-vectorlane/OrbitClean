@@ -21,14 +21,14 @@ public enum FileUtil {
 
     /// Total allocated size of a file or directory tree (does not follow symlinks).
     /// Uses lstat/readdir directly: markedly faster than URL resource values for large trees.
-    public static func allocatedSize(_ url: URL) -> Int64 {
+    public static func allocatedSize(_ url: URL, includePackages: Bool = false) -> Int64 {
         var st = stat()
         guard lstat(url.path, &st) == 0 else { return 0 }
         let mode = st.st_mode & S_IFMT
         if mode == S_IFLNK { return 0 }
         if mode == S_IFREG { return Int64(st.st_blocks) * 512 }
         guard mode == S_IFDIR else { return 0 }
-        return directorySize(url.path)
+        return directorySize(url.path, includePackages: includePackages)
     }
 
     private static let packageExts: Set<String> = [
@@ -50,7 +50,7 @@ public enum FileUtil {
         }
     }
 
-    private static func directorySize(_ path: String) -> Int64 {
+    private static func directorySize(_ path: String, includePackages: Bool) -> Int64 {
         guard let dir = opendir(path) else { return 0 }
         defer { closedir(dir) }
         var total: Int64 = 0
@@ -60,8 +60,8 @@ public enum FileUtil {
             let dtype = Int(ent.pointee.d_type)
             let child = path + "/" + name
             if dtype == Int(DT_DIR) {
-                if isPackageDirectory(name) { continue }
-                total += directorySize(child)
+                if !includePackages && isPackageDirectory(name) { continue }
+                total += directorySize(child, includePackages: includePackages)
             } else if dtype == Int(DT_REG) {
                 var cst = stat()
                 if lstat(child, &cst) == 0 { total += Int64(cst.st_blocks) * 512 }
@@ -72,7 +72,9 @@ public enum FileUtil {
                 if lstat(child, &cst) == 0 {
                     let m = cst.st_mode & S_IFMT
                     if m == S_IFREG { total += Int64(cst.st_blocks) * 512 }
-                    else if m == S_IFDIR && !isPackageDirectory(name) { total += directorySize(child) }
+                    else if m == S_IFDIR && (includePackages || !isPackageDirectory(name)) {
+                        total += directorySize(child, includePackages: includePackages)
+                    }
                 }
             }
         }

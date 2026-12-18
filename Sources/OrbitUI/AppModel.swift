@@ -1126,6 +1126,22 @@ public final class AppModel {
         orphans[idx].isSelected.toggle()
     }
 
+    public func selectLowConfidencePlanItems() {
+        guard var p = plan else { return }
+        for i in p.items.indices where !p.items[i].isMandatory && p.items[i].category != .application
+            && p.items[i].confidence == .low && !p.items[i].isDenied && !p.items[i].isShared {
+            p.items[i].isSelected = true
+        }
+        plan = p
+    }
+
+    public func selectAllOrphans() {
+        let selectableIDs = Set(visibleOrphans.filter { !$0.isDenied }.map(\.id))
+        for i in orphans.indices where selectableIDs.contains(orphans[i].id) {
+            orphans[i].isSelected = true
+        }
+    }
+
     public func selectHighConfidenceOrphans() {
         for i in orphans.indices where orphans[i].confidence == .high && !orphans[i].isDenied && !orphans[i].requiresAuthorization && !orphans[i].isRegistrationOnly {
             orphans[i].isSelected = true

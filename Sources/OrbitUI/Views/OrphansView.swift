@@ -112,6 +112,12 @@ public struct OrphansView: View {
                 .monospacedDigit()
                 Spacer(minLength: 8)
                 Button {
+                    model.selectAllOrphans()
+                } label: { Text(model.t("orphans.selectAll")) }
+                    .buttonStyle(OrbitButtonStyle(kind: .small, palette: palette))
+                    .disabled(model.visibleOrphans.allSatisfy { $0.isDenied })
+                    .opacity(model.visibleOrphans.allSatisfy { $0.isDenied } ? 0.5 : 1)
+                Button {
                     model.selectHighConfidenceOrphans()
                 } label: { Text(model.t("orphans.selectHigh")) }
                     .buttonStyle(OrbitButtonStyle(kind: .small, palette: palette))

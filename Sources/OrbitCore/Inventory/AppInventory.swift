@@ -69,13 +69,13 @@ public actor AppInventory {
     }
 
     nonisolated private func makeRecord(url: URL, receiptIDs: Set<String>, running: Set<String>, index: Int) -> AppRecord? {
-        guard let info = FileUtil.bundleInfo(url) else { return nil }
+        guard let info = Self.bundleInfo(for: url) else { return nil }
         let bid = info["CFBundleIdentifier"] as? String
         let name = (info["CFBundleDisplayName"] as? String)
             ?? (info["CFBundleName"] as? String)
             ?? url.deletingPathExtension().lastPathComponent
         let version = (info["CFBundleShortVersionString"] as? String) ?? (info["CFBundleVersion"] as? String)
-        let size = FileUtil.allocatedSize(url)
+        let size = FileUtil.allocatedSize(url, includePackages: true)
 
         var source: InstallSource = .thirdParty
         if FileUtil.exists(url.appendingPathComponent("Contents/_MASReceipt/receipt")) { source = .appStore }
@@ -119,6 +119,19 @@ public actor AppInventory {
                          source: source, isProtected: isProtected, teamID: team,
                          isRunning: bid.map { running.contains($0) } ?? false,
                          colorIndex: index, colorHex: palette[index % palette.count], shortName: short)
+    }
+
+    /// Reads bundle metadata, including iOS-wrapped apps whose real bundle lives under
+    /// `Wrapper/*.app` (e.g. App Store mobile apps sideloaded on Apple Silicon).
+    nonisolated private static func bundleInfo(for url: URL) -> [String: Any]? {
+        if let info = FileUtil.bundleInfo(url) { return info }
+        let wrapper = url.appendingPathComponent("Wrapper")
+        if let items = try? FileManager.default.contentsOfDirectory(at: wrapper, includingPropertiesForKeys: nil) {
+            for inner in items.sorted(by: { $0.path < $1.path }) where inner.pathExtension.lowercased() == "app" {
+                if let info = FileUtil.bundleInfo(inner) { return info }
+            }
+        }
+        return nil
     }
 
     /// Stable, unique row identity. Duplicate copies of the same app (e.g. "WeChat.app" and
