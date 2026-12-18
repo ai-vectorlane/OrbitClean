@@ -302,9 +302,10 @@ public actor DeletionExecutor {
             }
         }
 
-        // Quit the app if running.
+        // Quit the app and any helper processes owned by it. Helper apps may still be running
+        // even when the main bundle was not listed as running.
         onUpdate(ExecutionUpdate(stage: .quitApp, message: "quitApp"))
-        if app.isRunning {
+        do {
             let ok = await quitApp(app)
             if !ok {
                 report.aborted = true

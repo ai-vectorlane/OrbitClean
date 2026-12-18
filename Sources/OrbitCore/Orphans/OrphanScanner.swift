@@ -10,7 +10,7 @@ public struct OrphanScanner: Sendable {
         self.guardrail = CrashGuard(rules: rules)
     }
 
-    static func ownerID(for entry: IndexEntry) -> String? {
+    public static func ownerID(for entry: IndexEntry) -> String? {
         switch entry.kind {
         case .plugin, .screenSaver:
             return entry.bundleID.flatMap { ResidueMatcher.isReverseDNS($0) ? $0 : nil }
@@ -28,7 +28,7 @@ public struct OrphanScanner: Sendable {
             let n = entry.name
             return ResidueMatcher.isReverseDNS(n) ? n : nil
         case .library:
-            var candidate = entry.name
+            var candidate = ResidueMatcher.normalizedName(entry.name)
             if candidate.hasSuffix(".plist") { candidate = String(candidate.dropLast(6)) }
             if entry.category == .containers, let b = entry.bundleID, ResidueMatcher.isReverseDNS(b) { return b }
             if entry.category == .groupContainers {

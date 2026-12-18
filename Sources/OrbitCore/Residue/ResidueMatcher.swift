@@ -39,7 +39,13 @@ public struct ResidueMatcher: Sendable {
         return false
     }
 
-    static func isReverseDNS(_ s: String) -> Bool {
+    /// OrbitClean never overwrites on rollback; conflicting restores get a " (restored)" suffix
+    /// (e.g. `com.vendor.app (restored).mac`). Treat such entries as the original name when matching.
+    public static func normalizedName(_ name: String) -> String {
+        name.replacingOccurrences(of: " (restored)", with: "")
+    }
+
+    public static func isReverseDNS(_ s: String) -> Bool {
         let parts = s.split(separator: ".")
         guard parts.count >= 2 else { return false }
         guard let first = parts.first, first.count >= 2 else { return false }
@@ -52,20 +58,21 @@ public struct ResidueMatcher: Sendable {
     public func signals(for app: AppRecord, entry: IndexEntry, index: ResidueIndex, installed: [AppRecord]) -> [MatchSignal] {
         var signals: [MatchSignal] = []
         let bid = app.bundleID
-        let stem = entry.name.hasSuffix(".plist") ? String(entry.name.dropLast(6)) : entry.name
+        let entryName = ResidueMatcher.normalizedName(entry.name)
+        let stem = entryName.hasSuffix(".plist") ? String(entryName.dropLast(6)) : entryName
 
         switch entry.kind {
         case .library:
             if let bid {
                 if stem == bid { signals.append(.exactBundleID) }
-                if entry.name == bid || entry.name.hasPrefix(bid + ".") || entry.name.hasPrefix(bid + "-") || entry.name.hasPrefix(bid + "_") {
+                if entryName == bid || entryName.hasPrefix(bid + ".") || entryName.hasPrefix(bid + "-") || entryName.hasPrefix(bid + "_") {
                     signals.append(.bundleIDPrefix)
                 }
                 switch entry.category {
                 case .containers:
                     if entry.bundleID == bid { signals.append(.containerMapping) }
                 case .groupContainers:
-                    if entry.name == bid || entry.name.hasSuffix("." + bid) { signals.append(.groupId) }
+                    if entryName == bid || entryName.hasSuffix("." + bid) { signals.append(.groupId) }
                 default: break
                 }
             }
@@ -75,7 +82,7 @@ public struct ResidueMatcher: Sendable {
                     signals.append(entry.kind == .screenSaver ? .saverBundleID : .pluginInfoBundleID)
                 }
             }
-            if entry.kind == .screenSaver, entry.isCurrentSaver, ResidueMatcher.nameMatchesWordBoundary(entry.name, appName: app.displayName) {
+            if entry.kind == .screenSaver, entry.isCurrentSaver, ResidueMatcher.nameMatchesWordBoundary(entryName, appName: app.displayName) {
                 signals.append(.saverBundleID)
             }
         case .launchd:
@@ -95,7 +102,7 @@ public struct ResidueMatcher: Sendable {
             if let bid, let label = entry.launchLabel, label == bid || label.hasSuffix("." + bid) || label.hasPrefix(bid + ".") {
                 signals.append(.helperName)
             }
-            if entry.name == app.bundleURL.lastPathComponent || (app.bundleID.map { entry.name.hasPrefix($0) } ?? false) {
+            if entry.name == app.bundleURL.lastPathComponent || (app.bundleID.map { entryName.hasPrefix($0) } ?? false) {
                 signals.append(.helperName)
             }
         case .loginItem:
@@ -105,7 +112,7 @@ public struct ResidueMatcher: Sendable {
                     signals.append(.loginItemReference)
                 }
             }
-            if let team = entry.teamID, let appTeam = app.teamID, team == appTeam, ResidueMatcher.nameMatchesWordBoundary(entry.name, appName: app.displayName) {
+            if let team = entry.teamID, let appTeam = app.teamID, team == appTeam, ResidueMatcher.nameMatchesWordBoundary(entryName, appName: app.displayName) {
                 signals.append(.loginItemReference)
             }
         case .systemExtension:
@@ -118,14 +125,14 @@ public struct ResidueMatcher: Sendable {
         }
 
         if entry.kind != .systemExtension && entry.kind != .loginItem,
-           ResidueMatcher.nameMatchesWordBoundary(entry.name, appName: app.displayName) {
+           ResidueMatcher.nameMatchesWordBoundary(entryName, appName: app.displayName) {
             // Only let name matching stand alone for directory entries; otherwise it is noise.
             if entry.kind == .plugin || entry.kind == .screenSaver || entry.category != .preferences {
                 signals.append(.nameToken)
             }
         }
         if let bid, entry.kind != .systemExtension, entry.kind != .loginItem,
-           entry.name.lowercased().contains(bid.lowercased()) {
+           entryName.lowercased().contains(bid.lowercased()) {
             signals.append(.bundleIDPrefix)
         }
         // Deduplicate preserving order

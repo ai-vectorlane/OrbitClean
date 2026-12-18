@@ -1176,6 +1176,18 @@ private func testInterruptedRecoveryRestoresAndClosesHistory() async throws {
     try expect(!after.contains { $0.txnID == "txn-int" }, "no pending interruption after recovery")
 }
 
+private func testRestoredSuffixNormalization() throws {
+    let name = "com.tencent (restored).yybmac"
+    try expectEqual(ResidueMatcher.normalizedName(name), "com.tencent.yybmac", "restored suffix stripped")
+    let entry = makeEntry(url: URL(fileURLWithPath: "/Users/demo/Library/Application Support/\(name)"),
+                          name: name, category: .appSupport)
+    try expectEqual(OrphanScanner.ownerID(for: entry), "com.tencent.yybmac",
+                    "restored folder attributed to its original bundle ID")
+    let plist = makeEntry(url: URL(fileURLWithPath: "/Users/demo/Library/Preferences/com.demo.helper (restored).plist"),
+                          name: "com.demo.helper (restored).plist", category: .preferences)
+    try expectEqual(OrphanScanner.ownerID(for: plist), "com.demo.helper", "restored plist normalized")
+}
+
 // MARK: - Runner
 
 print("OrbitClean self-test")
@@ -1208,6 +1220,7 @@ await runCase("Uninstall verify ignores residue the user left unchecked") { try 
 await runCase("Commit falls back to administrator removal for root-owned staged items") { try await testCommitFallsBackToAdminForRootOwnedStagedItem() }
 await runCase("Failed commit keeps ticket staged for later administrator retry") { try await testFailedCommitKeepsTicketForLaterAdminRetry() }
 await runCase("Interrupted recovery restores items and closes inProgress history") { try await testInterruptedRecoveryRestoresAndClosesHistory() }
+await runCase("Restored rollback conflict suffix maps back to original bundle ID") { try testRestoredSuffixNormalization() }
 
 // MARK: - History retention / clear guard / system config snapshot
 

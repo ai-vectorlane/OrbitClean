@@ -69,11 +69,35 @@ public struct ToastMessage: Identifiable, Equatable {
 /// Requests a graceful quit first (≤5 s) and only force-quits after the user explicitly allows it.
 @MainActor
 public enum AppQuitter {
-    private static func runningApps(_ app: AppRecord) -> [NSRunningApplication] {
-        NSWorkspace.shared.runningApplications.filter { ra in
-            (app.bundleID != nil && ra.bundleIdentifier == app.bundleID)
-                || ra.bundleURL?.standardizedFileURL.path == app.bundleURL.standardizedFileURL.path
+    /// Running processes owned by the app: the main bundle plus embedded/helper apps
+    /// (e.g. `com.vendor.app.healthagent`) and engines launched from the app's
+    /// Application Support folder. Helper processes keep running in the background even
+    /// after the main bundle is deleted, unless they are terminated explicitly.
+    static func relatedApps(bundleID appBundleID: String?, bundlePath: String?, extraBundleIDs: [String] = []) -> [NSRunningApplication] {
+        let appPath = bundlePath.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+        let bid = appBundleID?.lowercased()
+        let extra = extraBundleIDs.map { $0.lowercased() }.filter { !$0.isEmpty }
+        return NSWorkspace.shared.runningApplications.filter { ra in
+            if let raBid = ra.bundleIdentifier?.lowercased(), !raBid.isEmpty {
+                if let bid, !bid.isEmpty, raBid == bid || raBid.hasPrefix(bid + ".") { return true }
+                if extra.contains(where: { raBid == $0 || raBid.hasPrefix($0 + ".") }) { return true }
+            }
+            guard let path = ra.bundleURL?.standardizedFileURL.path else { return false }
+            let normalizedPath = path.replacingOccurrences(of: " (restored)", with: "")
+            if let appPath, normalizedPath == appPath || normalizedPath.hasPrefix(appPath + "/") { return true }
+            if let bid, !bid.isEmpty {
+                let lower = normalizedPath.lowercased()
+                if lower.contains("/application support/\(bid)/") || lower.contains("/application support/\(bid) (restored)/")
+                    || lower.contains("/library/caches/\(bid)/") {
+                    return true
+                }
+            }
+            return false
         }
+    }
+
+    private static func runningApps(_ app: AppRecord) -> [NSRunningApplication] {
+        relatedApps(bundleID: app.bundleID, bundlePath: app.bundleURL.path)
     }
 
     public static func isRunning(_ app: AppRecord) -> Bool {
@@ -102,6 +126,30 @@ public enum AppQuitter {
             if running.allSatisfy({ $0.isTerminated }) { return true }
         }
         return false
+    }
+
+    /// Gracefully stop helper processes associated with orphan residues before deleting them.
+    public static func quitRelated(bundleIDs: [String], paths: [String]) async {
+        let bids = bundleIDs.filter { !$0.isEmpty }
+        let running = NSWorkspace.shared.runningApplications.filter { ra in
+            if let raBid = ra.bundleIdentifier?.lowercased(), !raBid.isEmpty,
+               bids.contains(where: { let b = $0.lowercased(); return raBid == b || raBid.hasPrefix(b + ".") }) {
+                return true
+            }
+            guard let path = ra.bundleURL?.standardizedFileURL.path else { return false }
+            let normalized = path.replacingOccurrences(of: " (restored)", with: "")
+            return paths.contains { p in
+                let np = p.replacingOccurrences(of: " (restored)", with: "")
+                return normalized == np || normalized.hasPrefix(np + "/")
+            }
+        }
+        guard !running.isEmpty else { return }
+        for r in running { r.terminate() }
+        for _ in 0..<25 {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            if running.allSatisfy({ $0.isTerminated }) { return }
+        }
+        for r in running where !r.isTerminated { r.forceTerminate() }
     }
 }
 
@@ -1175,6 +1223,10 @@ public final class AppModel {
         execSteps[0].titleKey = "exec.preflight"
         Task { [weak self] in
             do {
+                // Orphan residues may still belong to running helper agents (e.g. vendor health
+                // or wallpaper helpers); stop them before deleting their files.
+                await AppQuitter.quitRelated(bundleIDs: selected.compactMap { $0.ownerBundleID },
+                                             paths: selected.map { $0.url.path })
                 let report = try await engine.executeBatch(request, installed: installed, policy: policy, onPermissionDenied: { [weak self] retryCount in
                     guard let self else { return .skip }
                     return await self.awaitFullDiskAccess(retryCount: retryCount)
