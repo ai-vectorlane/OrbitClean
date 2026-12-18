@@ -29,9 +29,6 @@ public struct RootView: View {
                 sidebar(palette)
                 VStack(spacing: 0) {
                     topBar(palette)
-                    if model.trialBannerVisible {
-                        trialBanner(palette)
-                    }
                     Rectangle().fill(palette.stroke.opacity(0.6)).frame(height: 1)
                     content(palette)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -93,52 +90,11 @@ public struct RootView: View {
         case .confirmUninstall: model.sheet = nil
         case .confirmFiles: model.sheet = nil
         case .confirmOrphans: model.sheet = nil
-        case .activation: model.sheet = nil
         case .whitelist: model.sheet = nil
         case .legal: model.sheet = nil
-        case .licensedInfo: model.sheet = nil
-        case .paywall: model.sheet = nil
         case .result: break
         case .interrupted: break
         }
-    }
-
-    /// Non-blocking, dismissible notice shown once on the expiry day (FR-PRO-05).
-    private func trialBanner(_ palette: OrbitPalette) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: "clock.badge.exclamationmark")
-                .font(.system(size: 11.5))
-                .foregroundStyle(palette.amber)
-            Text(model.t("banner.trialToday"))
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(palette.text)
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 8)
-            Button {
-                model.sheet = .paywall
-            } label: {
-                Text(model.t("banner.trialTodayCta"))
-            }
-            .buttonStyle(OrbitButtonStyle(kind: .small, palette: palette))
-            .fixedSize()
-            Button {
-                model.dismissTrialBanner()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(palette.text3)
-                    .frame(width: 20, height: 20)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help(model.t("banner.dismiss"))
-            .accessibilityLabel(model.t("banner.dismiss"))
-        }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 8)
-        .background(palette.amber.opacity(palette.isDark ? 0.09 : 0.12))
-        .overlay(alignment: .bottom) { Rectangle().fill(palette.amber.opacity(0.22)).frame(height: 1) }
     }
 
     /// Force-quit consent shown when a running app ignores the graceful quit for 5 seconds.
@@ -293,10 +249,6 @@ public struct RootView: View {
             navItem(.settings, icon: "gearshape", palette: palette, badge: 0)
 
             Spacer(minLength: 12)
-
-            TrialCardView(model: model, palette: palette)
-                .padding(.horizontal, 12)
-                .padding(.bottom, 14)
         }
         .frame(width: OrbitMetrics.sidebarWidth)
         .background(
@@ -460,12 +412,6 @@ public struct RootView: View {
             ConfirmOrphansSheet(model: model, palette: palette)
         case .result(let report, let ctx):
             ResultSheet(model: model, palette: palette, report: report, ctx: ctx)
-        case .paywall:
-            PaywallSheet(model: model, palette: palette)
-        case .activation:
-            ActivationSheet(model: model, palette: palette)
-        case .licensedInfo:
-            LicensedInfoSheet(model: model, palette: palette)
         case .whitelist:
             WhitelistSheet(model: model, palette: palette)
         case .legal:

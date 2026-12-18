@@ -38,9 +38,6 @@ public enum ActiveSheet: Identifiable {
     case confirmFiles
     case confirmOrphans
     case result(UninstallReport, ResultContext)
-    case paywall
-    case activation
-    case licensedInfo
     case whitelist
     case legal
     case interrupted(txnID: String, count: Int)
@@ -51,9 +48,6 @@ public enum ActiveSheet: Identifiable {
         case .confirmFiles: return "confirmFiles"
         case .confirmOrphans: return "confirmOrphans"
         case .result: return "result"
-        case .paywall: return "paywall"
-        case .activation: return "activation"
-        case .licensedInfo: return "licensedInfo"
         case .whitelist: return "whitelist"
         case .legal: return "legal"
         case .interrupted: return "interrupted"
@@ -197,8 +191,7 @@ public final class AppModel {
     public var nav: NavPage = .dashboard
     public var globalQuery: String = ""
 
-    // MARK: License & history
-    public var license: LicenseSnapshot
+    // MARK: History
     public var history: [HistoryRecord] = []
     public var pendingInterruptions: [(txnID: String, count: Int)] = []
 
@@ -260,7 +253,6 @@ public final class AppModel {
     @ObservationIgnored private var fdaPollTask: Task<Void, Never>?
     public var residualRecheckApp: String?
     public var residualRecheckItems: [OrphanItem] = []
-    public var trialBannerDismissed = false
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var planTask: Task<Void, Never>?
     @ObservationIgnored public var filesTask: Task<Void, Never>?
@@ -278,10 +270,6 @@ public final class AppModel {
             createdEngine = try? OrbitEngine(rules: r)
         }
         self.engine = createdEngine
-        let now = Date()
-        self.license = LicenseSnapshot(state: .trial(remainingDays: 15, expiresAt: now.addingTimeInterval(15 * 86400)),
-                                       firstLaunchAt: now, expiresAt: now.addingTimeInterval(15 * 86400),
-                                       maxSeenAt: now, deviceID: "", clockAnomaly: false)
         self.disk = nil
     }
 
@@ -311,7 +299,6 @@ public final class AppModel {
             showToast(t("toast.scanFailed"))
             return
         }
-        license = await engine.licenseSnapshot()
         await engine.finishCommittedCleanup()
         pendingInterruptions = await engine.pendingInterruptions()
         history = await engine.history()
@@ -461,7 +448,7 @@ public final class AppModel {
 
     /// Development-only hooks driven by environment variables (used for automated screenshots and QA):
     /// ORBITCLEAN_NAV=<dashboard|uninstall|files|orphans|history|settings>
-    /// ORBITCLEAN_SHEET=<paywall|activation|licensedInfo|whitelist|confirmUninstall|confirmFiles|confirmOrphans|resultSuccess|resultRollback>
+    /// ORBITCLEAN_SHEET=<whitelist|confirmUninstall|confirmFiles|confirmOrphans|resultSuccess|resultRollback>
     /// ORBITCLEAN_LANG=<zh|en> ORBITCLEAN_APPEARANCE=<dark|light|system>
     /// ORBITCLEAN_RESULT_ONLY=1 keeps the result sheet without scanning.
     private func applyDebugHooks() {
@@ -470,9 +457,6 @@ public final class AppModel {
         if let a = env["ORBITCLEAN_APPEARANCE"], let ap = AppAppearance(rawValue: a) { settings.appearance = ap }
         if let p = env["ORBITCLEAN_NAV"], let page = NavPage(rawValue: p) { nav = page }
         switch env["ORBITCLEAN_SHEET"] {
-        case "paywall": sheet = .paywall
-        case "activation": sheet = .activation
-        case "licensedInfo": sheet = .licensedInfo
         case "whitelist": sheet = .whitelist
         case "legal": sheet = .legal
         case "confirmUninstall":
@@ -639,7 +623,6 @@ public final class AppModel {
     }
     public var appCleanableCount: Int { apps.filter { !$0.isProtected && $0.totalSize > 0 }.count }
     public var appResidueBytes: Int64 { apps.filter { !$0.isProtected }.reduce(0) { $0 + $1.residueSize } }
-    public var canExecute: Bool { license.state.canExecute }
 
     public var filteredApps: [AppRecord] {
         // Keep OrbitClean in `apps` so its own data is never treated as an orphan or residue,
@@ -759,7 +742,6 @@ public final class AppModel {
 
     public func requestUninstall() {
         guard let plan else { return }
-        if !license.state.canExecute { sheet = .paywall; return }
         if plan.selectedItems.isEmpty { showToast(t("toast.noSelection")); return }
         sheet = .confirmUninstall
     }
@@ -767,7 +749,6 @@ public final class AppModel {
     public func confirmUninstallAndRun() {
         guard let plan, let engine, let index else { return }
         let app = plan.app
-        if !license.state.canExecute { sheet = .paywall; return }
         let selected = plan.selectedItems
         let installed = apps
         let policy = makePolicy() ?? SafetyPolicy(rules: emptyRules())
@@ -796,12 +777,7 @@ public final class AppModel {
             } catch {
                 await MainActor.run { [weak self] in
                     self?.executing = false
-                    if case EngineError.licenseExpired = error {
-                        self?.sheet = .paywall
-                        self?.showToast(self?.t("toast.licenseExpired") ?? "")
-                    } else {
-                        self?.showToast(error.localizedDescription)
-                    }
+                    self?.showToast(error.localizedDescription)
                 }
             }
         }
@@ -1128,7 +1104,6 @@ public final class AppModel {
     }
 
     public func requestDeleteFiles() {
-        if !license.state.canExecute { sheet = .paywall; return }
         if selectedFiles.isEmpty { showToast(t("toast.noSelection")); return }
         sheet = .confirmFiles
     }
@@ -1136,7 +1111,6 @@ public final class AppModel {
     public func confirmDeleteFilesAndRun() {
         guard let engine else { return }
         let selected = selectedFiles
-        if !license.state.canExecute { sheet = .paywall; return }
         let targets = selected.map { RemovalTarget(file: $0) }
         let extraRoots = settings.scanRoots
         guard let policy = makePolicy(extraRoots: extraRoots) else { return }
@@ -1184,12 +1158,7 @@ public final class AppModel {
 
     private func handleExecError(_ error: Error) {
         executing = false
-        if case EngineError.licenseExpired = error {
-            sheet = .paywall
-            showToast(t("toast.licenseExpired"))
-        } else {
-            showToast(error.localizedDescription)
-        }
+        showToast(error.localizedDescription)
     }
 
     // MARK: - Orphans
@@ -1233,7 +1202,6 @@ public final class AppModel {
     }
 
     public func requestDeleteOrphans() {
-        if !license.state.canExecute { sheet = .paywall; return }
         if selectedOrphans.isEmpty { showToast(t("toast.noSelection")); return }
         sheet = .confirmOrphans
     }
@@ -1241,7 +1209,6 @@ public final class AppModel {
     public func confirmDeleteOrphansAndRun() {
         guard let engine else { return }
         let selected = selectedOrphans
-        if !license.state.canExecute { sheet = .paywall; return }
         let targets = selected.map { RemovalTarget(orphan: $0) }
         guard let policy = makePolicy() else { return }
         let title = "\(t("orphans.title")) · \(selected.count) \(t("history.items"))"
@@ -1323,78 +1290,6 @@ public final class AppModel {
             panel.beginSheetModal(for: win, completionHandler: completion)
         } else {
             panel.begin(completionHandler: completion)
-        }
-    }
-
-    // MARK: - Trial expiry banner (non-blocking, shown once on the expiry day)
-
-    public var trialBannerVisible: Bool {
-        guard !trialBannerDismissed, case .trial(let days, let expiresAt) = license.state else { return false }
-        let stamp = String(Int64(expiresAt.timeIntervalSince1970))
-        if UserDefaults.standard.string(forKey: "orbit.trialBannerShownExpiry") == stamp { return false }
-        return days <= 1 && Calendar.current.isDate(expiresAt, inSameDayAs: Date())
-    }
-
-    public func dismissTrialBanner() {
-        if case .trial(_, let expiresAt) = license.state {
-            UserDefaults.standard.set(String(Int64(expiresAt.timeIntervalSince1970)), forKey: "orbit.trialBannerShownExpiry")
-        }
-        trialBannerDismissed = true
-    }
-
-    // MARK: - License actions
-
-    public func refreshLicense() {
-        guard let engine else { return }
-        Task { [weak self] in
-            let snap = await engine.refreshLicense()
-            await MainActor.run { self?.license = snap }
-        }
-    }
-
-    public func activate(code: String) {
-        guard let engine else { return }
-        Task { [weak self] in
-            do {
-                let snap = try await engine.activate(code: code)
-                await MainActor.run {
-                    guard let self else { return }
-                    self.license = snap
-                    self.sheet = nil
-                    self.showToast(self.t("act.success") + " · " + self.t("act.successSub"))
-                    if let app = self.selectedApp { self.loadPlan(for: app) }
-                }
-            } catch let e as LicenseError {
-                await MainActor.run {
-                    guard let self else { return }
-                    let msg: String
-                    switch e {
-                    case .deviceMismatch: msg = self.t("act.device")
-                    case .invalidFormat, .invalidSignature, .corruptedState: msg = self.t("act.invalid")
-                    case .noPurchaseFound: msg = self.t("act.noPurchase")
-                    }
-                    self.showToast(msg)
-                }
-            } catch {
-                await MainActor.run { self?.showToast(self?.t("act.invalid") ?? "") }
-            }
-        }
-    }
-
-    public func restorePurchase() {
-        guard let engine else { return }
-        Task { [weak self] in
-            do {
-                let snap = try await engine.restorePurchase()
-                await MainActor.run {
-                    self?.license = snap
-                    self?.showToast((self?.t("act.restored") ?? "") + " · " + (self?.t("act.restoredSub") ?? ""))
-                }
-            } catch {
-                await MainActor.run {
-                    self?.showToast((self?.t("act.noPurchase") ?? "") + " · " + (self?.t("act.noPurchaseSub") ?? ""))
-                }
-            }
         }
     }
 

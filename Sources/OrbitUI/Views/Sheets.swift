@@ -171,7 +171,6 @@ struct ConfirmUninstallSheet: View {
                         CheckBullet(text: model.t("confirm.verify"), palette: palette)
                         let blocked = plan.items.filter { $0.isDenied }.count
                         CheckBullet(text: (blocked > 0 ? model.tf("confirm.guardBlocked", blocked) : "") + model.t("confirm.guard"), palette: palette)
-                        CheckBullet(text: licenseLine, palette: palette)
                     }
                     .padding(.bottom, 14)
 
@@ -188,13 +187,6 @@ struct ConfirmUninstallSheet: View {
         }
     }
 
-    private var licenseLine: String {
-        switch model.license.state {
-        case .trial(let days, _): return model.tf("confirm.trial", days)
-        case .licensed: return model.t("confirm.licensed")
-        case .expired: return model.t("settings.licenseTagExpired")
-        }
-    }
 
     private func categorySums(_ plan: RemovalPlan) -> [(FileCategory, Int64)] {
         var sums: [FileCategory: Int64] = [:]
@@ -256,7 +248,6 @@ struct ConfirmFilesSheet: View {
 
                 VStack(alignment: .leading, spacing: 0) {
                     CheckBullet(text: model.t("confirm.filesBullets"), palette: palette)
-                    CheckBullet(text: licenseLine, palette: palette)
                 }
                 .padding(.bottom, 14)
 
@@ -272,13 +263,6 @@ struct ConfirmFilesSheet: View {
         }
     }
 
-    private var licenseLine: String {
-        switch model.license.state {
-        case .trial(let days, _): return model.tf("confirm.trial", days)
-        case .licensed: return model.t("confirm.licensed")
-        case .expired: return model.t("settings.licenseTagExpired")
-        }
-    }
 
     private func kindSums(_ files: [LargeFile]) -> [(FileKind, Int64)] {
         var sums: [FileKind: Int64] = [:]
@@ -340,7 +324,6 @@ struct ConfirmOrphansSheet: View {
                 VStack(alignment: .leading, spacing: 0) {
                     CheckBullet(text: model.t("confirm.orphansBullets"), palette: palette)
                     CheckBullet(text: model.t("confirm.verify"), palette: palette)
-                    CheckBullet(text: licenseLine, palette: palette)
                 }
                 .padding(.bottom, 14)
 
@@ -356,192 +339,6 @@ struct ConfirmOrphansSheet: View {
         }
     }
 
-    private var licenseLine: String {
-        switch model.license.state {
-        case .trial(let days, _): return model.tf("confirm.trial", days)
-        case .licensed: return model.t("confirm.licensed")
-        case .expired: return model.t("settings.licenseTagExpired")
-        }
-    }
-}
-
-// MARK: - Paywall
-
-struct PaywallSheet: View {
-    var model: AppModel
-    var palette: OrbitPalette
-
-    var body: some View {
-        let expired = model.license.state.isExpired
-        ModalContainer(palette: palette, width: 440) {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 8) {
-                    Image(systemName: expired ? "lock.fill" : "sparkles")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(expired ? palette.amber : palette.cyan)
-                    Text(expired ? model.t("pay.titleExpired") : model.t("pay.title"))
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(palette.text)
-                }
-                Text(model.t("pay.price"))
-                    .font(.system(size: 38, weight: .semibold, design: .rounded))
-                    .foregroundStyle(palette.text)
-                    .padding(.top, 10)
-                Text(model.t("pay.sub"))
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(palette.text2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.top, 2)
-                    .padding(.bottom, 14)
-
-                if expired {
-                    VStack(alignment: .leading, spacing: 0) {
-                        CheckBullet(text: model.t("pay.expiredWarn"), color: palette.amber, palette: palette)
-                        CheckBullet(text: model.t("pay.expiredBullet"), palette: palette)
-                        CheckBullet(text: model.t("pay.expiredBullet2"), palette: palette)
-                    }
-                    .padding(.bottom, 12)
-                } else if case .trial(let days, _) = model.license.state {
-                    VStack(alignment: .leading, spacing: 0) {
-                        CheckBullet(text: model.tf("pay.trialBullet", days), palette: palette)
-                        CheckBullet(text: model.t("pay.trialBullet2"), palette: palette)
-                    }
-                    .padding(.bottom, 12)
-                }
-
-                HStack(spacing: 8) {
-                    Button { model.sheet = nil } label: { Text(model.t("pay.later")) }
-                        .buttonStyle(OrbitButtonStyle(kind: .ghost, palette: palette))
-                    Spacer(minLength: 4)
-                    Button { model.sheet = .activation } label: { Text(model.t("pay.enterCode")) }
-                        .buttonStyle(OrbitButtonStyle(kind: .secondary, palette: palette))
-                    Button {
-                        if let url = URL(string: "https://orbitclean.app/buy") {
-                            NSWorkspace.shared.open(url)
-                        }
-                    } label: { Text(model.t("pay.buy")) }
-                        .buttonStyle(OrbitButtonStyle(kind: .primary, palette: palette))
-                }
-            }
-        }
-    }
-}
-
-// MARK: - Activation
-
-struct ActivationSheet: View {
-    var model: AppModel
-    var palette: OrbitPalette
-    @State private var code: String = ""
-
-    var body: some View {
-        ModalContainer(palette: palette, width: 480) {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 8) {
-                    Image(systemName: "key.fill")
-                        .font(.system(size: 13))
-                        .foregroundStyle(palette.violet)
-                    Text(model.t("act.title"))
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(palette.text)
-                }
-                Text(model.t("act.desc"))
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(palette.text2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.top, 6)
-                    .padding(.bottom, 12)
-
-                TextField(model.t("act.placeholder"), text: $code, prompt: Text(model.t("act.placeholder")).foregroundColor(palette.text3))
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .foregroundStyle(palette.text)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.inputBg))
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.stroke2, lineWidth: 1))
-
-                HStack(spacing: 8) {
-                    Button {
-                        code = LicenseManager.demoActivationCode
-                    } label: { Text(model.t("act.demoFill")) }
-                        .buttonStyle(OrbitButtonStyle(kind: .smallGhost, palette: palette))
-                    Spacer()
-                }
-                .padding(.top, 8)
-                .padding(.bottom, 10)
-
-                CheckBullet(text: model.t("act.bullet"), palette: palette)
-                    .padding(.bottom, 14)
-
-                HStack(spacing: 10) {
-                    Spacer()
-                    Button {
-                        model.sheet = nil
-                    } label: { Text(model.t("act.cancel")) }
-                        .buttonStyle(OrbitButtonStyle(kind: .secondary, palette: palette))
-                        .keyboardShortcut(.cancelAction)
-                    Button {
-                        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if trimmed.isEmpty {
-                            model.showToast(model.t("act.empty"))
-                        } else {
-                            model.activate(code: trimmed)
-                        }
-                    } label: { Text(model.t("act.confirm")) }
-                        .buttonStyle(OrbitButtonStyle(kind: .primary, palette: palette))
-                }
-            }
-        }
-    }
-}
-
-// MARK: - Licensed info
-
-struct LicensedInfoSheet: View {
-    var model: AppModel
-    var palette: OrbitPalette
-
-    var body: some View {
-        ModalContainer(palette: palette, width: 420) {
-            VStack(alignment: .leading, spacing: 0) {
-                ZStack {
-                    Circle()
-                        .fill(LinearGradient(colors: [palette.green.opacity(0.35), palette.cyan.opacity(0.2)], startPoint: .topLeading, endPoint: .bottomTrailing))
-                        .overlay(Circle().stroke(Color.white.opacity(0.22), lineWidth: 1))
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 20, weight: .bold))
-                        .foregroundStyle(palette.text)
-                }
-                .frame(width: 50, height: 50)
-                .padding(.bottom, 12)
-
-                Text(model.t("pay.licensedTitle"))
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(palette.text)
-                Text(model.t("pay.licensedSub"))
-                    .font(.system(size: 12))
-                    .foregroundStyle(palette.text2)
-                    .padding(.top, 4)
-                    .padding(.bottom, 14)
-
-                ModalRowsBox(palette: palette) {
-                    ModalRow(label: model.t("pay.rowType"), value: model.t("pay.rowTypeValue"), palette: palette)
-                    ModalRow(label: model.t("pay.rowDevices"), value: model.t("pay.rowDevicesValue"), palette: palette)
-                    ModalRow(label: model.t("pay.rowValid"), value: model.t("pay.rowValidValue"), valueColor: palette.green, palette: palette)
-                    ModalRow(label: model.t("pay.rowVerify"), value: model.t("pay.rowVerifyValue"), palette: palette)
-                }
-                .padding(.bottom, 14)
-
-                HStack {
-                    Spacer()
-                    Button { model.sheet = nil } label: { Text(model.t("pay.done")) }
-                        .buttonStyle(OrbitButtonStyle(kind: .primary, palette: palette))
-                        .keyboardShortcut(.defaultAction)
-                }
-            }
-        }
-    }
 }
 
 // MARK: - Whitelist
@@ -684,7 +481,7 @@ struct InterruptedSheet: View {
 }
 
 
-// MARK: - License & privacy
+// MARK: - Legal & privacy
 
 struct LegalSheet: View {
     var model: AppModel

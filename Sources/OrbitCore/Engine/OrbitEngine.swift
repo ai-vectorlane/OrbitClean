@@ -2,11 +2,9 @@ import Foundation
 import OrbitKit
 
 public enum EngineError: Error, LocalizedError, Equatable {
-    case licenseExpired
     case notReady
     public var errorDescription: String? {
         switch self {
-        case .licenseExpired: return "trialExpired"
         case .notReady: return "notReady"
         }
     }
@@ -96,7 +94,6 @@ public actor OrbitEngine {
     public nonisolated let rules: RulePack
     public nonisolated let config: StagingConfig
     public let store: LocalStore
-    public let license: LicenseManager
     public let inventory: AppInventory
     public let binder: RuntimeBinder
     public let executor: DeletionExecutor
@@ -108,7 +105,6 @@ public actor OrbitEngine {
     public init(config: StagingConfig = StagingConfig(),
                 rules: RulePack? = nil,
                 store: LocalStore? = nil,
-                license: LicenseManager? = nil,
                 adminMover: AdminMoving = AdminMover.shared,
                 runningBundleIDs: @escaping @Sendable () -> Set<String> = { [] }) throws {
         let r = try rules ?? RulePackLoader.load()
@@ -116,7 +112,6 @@ public actor OrbitEngine {
         self.config = config
         let s = try store ?? LocalStore(directory: config.supportDirectory)
         self.store = s
-        self.license = license ?? LicenseManager(directory: config.supportDirectory)
         self.inventory = AppInventory(rules: r, runningBundleIDs: runningBundleIDs)
         self.binder = RuntimeBinder()
         self.inUse = InUseInspector()
@@ -187,7 +182,7 @@ public actor OrbitEngine {
         largeFileScanner.scan(roots: roots, threshold: threshold, whitelist: whitelist)
     }
 
-    // MARK: Execution (license gate lives here, in the engine layer)
+    // MARK: Execution
 
     public func executeUninstall(app: AppRecord, selected: [ResidueItem], planScoped: Set<String>,
                                  index: ResidueIndex, installed: [AppRecord], policy: SafetyPolicy,
@@ -195,8 +190,6 @@ public actor OrbitEngine {
                                  quitApp: @escaping @Sendable (AppRecord) async -> Bool,
                                  onPermissionDenied: (@Sendable (Int) async -> PermissionDecision)? = nil,
                                  onUpdate: @escaping @Sendable (ExecutionUpdate) -> Void) async throws -> UninstallReport {
-        let snap = await license.refresh()
-        guard snap.state.canExecute else { throw EngineError.licenseExpired }
         return await executor.executeUninstall(app: app, selected: selected, planScoped: planScoped,
                                                index: index, installed: installed, matcher: matcher,
                                                policy: policy, deepCleanEnabled: deepCleanEnabled,
@@ -207,8 +200,6 @@ public actor OrbitEngine {
     public func executeBatch(_ request: BatchRemovalRequest, installed: [AppRecord], policy: SafetyPolicy,
                              onPermissionDenied: (@Sendable (Int) async -> PermissionDecision)? = nil,
                              onUpdate: @escaping @Sendable (ExecutionUpdate) -> Void) async throws -> UninstallReport {
-        let snap = await license.refresh()
-        guard snap.state.canExecute else { throw EngineError.licenseExpired }
         return await executor.executeBatch(request, installed: installed, policy: policy,
                                            onPermissionDenied: onPermissionDenied, onUpdate: onUpdate)
     }
@@ -225,24 +216,6 @@ public actor OrbitEngine {
         if await store.hasInProgressHistory() { return false }
         try? await store.clearHistory()
         return true
-    }
-
-    public func licenseSnapshot() async -> LicenseSnapshot {
-        await license.refresh()
-    }
-
-    public func refreshLicense() async -> LicenseSnapshot {
-        await license.refresh()
-    }
-
-    public func activate(code: String) async throws -> LicenseSnapshot {
-        let snap = try await license.activate(code: code)
-        await store.audit(.purchase, path: "offline-activation", outcome: "licensed")
-        return snap
-    }
-
-    public func restorePurchase() async throws -> LicenseSnapshot {
-        try await license.restorePurchase()
     }
 
     public func pendingInterruptions() async -> [(txnID: String, count: Int)] {

@@ -352,117 +352,6 @@ private func testStagingErrorsAndLock() async throws {
     b.unlock()
 }
 
-private func makeManager(_ dir: URL, clock: ClockBox) -> LicenseManager {
-    LicenseManager(directory: dir, useKeychain: false, now: { clock.date }, deviceIDProvider: { "TEST-DEVICE" })
-}
-
-private func testLicenseTrial() async throws {
-    let dir = try makeTempDir("license-trial")
-    defer { try? FileManager.default.removeItem(at: dir) }
-    let clock = ClockBox()
-    let mgr = makeManager(dir, clock: clock)
-    let start = await mgr.loadOrStart()
-    let expectedExpiry = Date(timeIntervalSince1970: clock.date.timeIntervalSince1970 + LicenseManager.trialSeconds)
-    try expectEqual(start.state, .trial(remainingDays: 15, expiresAt: expectedExpiry))
-    try expect(start.state.canExecute, "trial can execute")
-
-    clock.advance(days: 14)
-    let day14 = await mgr.refresh()
-    if case .trial(let days, _) = day14.state { try expectEqual(days, 1) } else { throw TestFailure(message: "expected trial, got \(day14.state)", file: #file, line: #line) }
-    try expect(day14.state.canExecute, "trial day 14 can execute")
-
-    clock.advance(days: 2) // day 16
-    let expired = await mgr.refresh()
-    try expect(!expired.state.canExecute, "expired trial blocks execution")
-    if case .expired = expired.state {} else { throw TestFailure(message: "expected expired, got \(expired.state)", file: #file, line: #line) }
-}
-
-private func testLicenseClockRollback() async throws {
-    let dir = try makeTempDir("license-clock")
-    defer { try? FileManager.default.removeItem(at: dir) }
-    let clock = ClockBox()
-    let mgr = makeManager(dir, clock: clock)
-    _ = await mgr.loadOrStart()
-    clock.advance(days: 10)
-    let day10 = await mgr.refresh()
-    clock.advance(days: -5) // user winds clock back
-    let rolled = await mgr.refresh()
-    try expect(rolled.clockAnomaly, "clock anomaly flagged")
-    if case .trial(let before, _) = day10.state, case .trial(let after, _) = rolled.state {
-        try expect(after <= before, "rolling back the clock never adds trial time")
-    } else { throw TestFailure(message: "expected trial states", file: #file, line: #line) }
-
-    // Tampered license.json invalidates the envelope; a fresh trial is started without crashing.
-    let file = dir.appendingPathComponent("license.json")
-    var raw = try Data(contentsOf: file)
-    raw.append(contentsOf: Data("tampered".utf8))
-    try raw.write(to: file)
-    let mgr2 = makeManager(dir, clock: clock)
-    let afterTamper = await mgr2.loadOrStart()
-    try expectEqual(afterTamper.deviceID, "TEST-DEVICE")
-}
-
-private func testLicenseActivation() async throws {
-    let dir = try makeTempDir("license-activate")
-    defer { try? FileManager.default.removeItem(at: dir) }
-    let clock = ClockBox()
-    let mgr = makeManager(dir, clock: clock)
-    _ = await mgr.loadOrStart()
-
-    for bad in ["", "garbage", "OC1.bm90LWpzb24=.AAAA", "OC1.eyJ2IjoxfQ.invalid"] {
-        do { _ = try await mgr.activate(code: bad); throw TestFailure(message: "code should be rejected: \(bad)", file: #file, line: #line) } catch is LicenseError {}
-    }
-
-    let snap = try await mgr.activate(code: LicenseManager.demoActivationCode)
-    try expectEqual(snap.state, .licensed(plan: "pro"))
-    try expect(snap.state.canExecute, "licensed can execute")
-
-    clock.advance(days: 400)
-    let still = await mgr.refresh()
-    try expectEqual(still.state, .licensed(plan: "pro"))
-
-    let mgr2 = makeManager(dir, clock: clock)
-    let reloaded = await mgr2.loadOrStart()
-    try expectEqual(reloaded.state, .licensed(plan: "pro"))
-
-    // The bundled public key must verify the bundled demo code.
-    let parts = LicenseManager.demoActivationCode.split(separator: ".")
-    try expectEqual(parts.count, 3)
-    func b64url(_ s: Substring) -> Data {
-        var t = String(s).replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-        while t.count % 4 != 0 { t += "=" }
-        return Data(base64Encoded: t) ?? Data()
-    }
-    let payload = b64url(parts[1])
-    let sig = b64url(parts[2])
-    let pubKey = try Curve25519.Signing.PublicKey(rawRepresentation: Data(base64Encoded: LicenseManager.activationPublicKeyBase64)!)
-    try expect(pubKey.isValidSignature(sig, for: payload), "demo code signature verifies")
-}
-
-private func testDeviceBoundLicense() async throws {
-    let priv = Curve25519.Signing.PrivateKey()
-    let pubB64 = priv.publicKey.rawRepresentation.base64EncodedString()
-    let payload = #"{"v":1,"plan":"pro","deviceId":"DEVICE-A","issuedAt":1800000000}"#
-    let code = "OC1." + Data(payload.utf8).base64EncodedString() + "." + (try priv.signature(for: Data(payload.utf8))).base64EncodedString()
-
-    let dirA = try makeTempDir("license-devA"); defer { try? FileManager.default.removeItem(at: dirA) }
-    let dirB = try makeTempDir("license-devB"); defer { try? FileManager.default.removeItem(at: dirB) }
-    let clock = ClockBox()
-    let mgrA = LicenseManager(directory: dirA, useKeychain: false, now: { clock.date },
-                              activationPublicKeyBase64: pubB64, deviceIDProvider: { "DEVICE-A" })
-    _ = await mgrA.loadOrStart()
-    let ok = try await mgrA.activate(code: code)
-    try expectEqual(ok.state, .licensed(plan: "pro"))
-
-    let mgrB = LicenseManager(directory: dirB, useKeychain: false, now: { clock.date },
-                              activationPublicKeyBase64: pubB64, deviceIDProvider: { "DEVICE-B" })
-    _ = await mgrB.loadOrStart()
-    do {
-        _ = try await mgrB.activate(code: code)
-        throw TestFailure(message: "device-bound code must be rejected on another device", file: #file, line: #line)
-    } catch is LicenseError {}
-}
-
 private func testLargeFiles() async throws {
     let rules = try RulePackLoader.load()
     let c = FileClassifier(rules: rules)
@@ -551,8 +440,7 @@ private func testEngineBatchEndToEnd() async throws {
     try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
     let config = StagingConfig(supportDirectory: support, homeDirectory: fx.root)
     let store = try LocalStore(directory: support)
-    let license = LicenseManager(directory: support, useKeychain: false, now: { Date() }, deviceIDProvider: { "SELF-TEST" })
-    let engine = try OrbitEngine(config: config, store: store, license: license)
+    let engine = try OrbitEngine(config: config, store: store)
     let policy = SafetyPolicy(rules: fx.rules, extraRoots: [fx.root.path])
 
     let dir = fx.root.appendingPathComponent("targets", isDirectory: true)
@@ -581,27 +469,6 @@ private func testEngineBatchEndToEnd() async throws {
     try expect(history.first?.targetName == "Self-test cleanup", "history target name")
     try expect(history.first?.id == report.historyID, "history record matches report")
 
-    // Engine-level license gate: an expired trial must refuse to execute.
-    let expiredDir = fx.root.appendingPathComponent("expired-support", isDirectory: true)
-    try FileManager.default.createDirectory(at: expiredDir, withIntermediateDirectories: true)
-    let f3 = dir.appendingPathComponent("big3.bin")
-    try Data(count: 1_048_576).write(to: f3)
-    let expiredStore = try LocalStore(directory: expiredDir)
-    let expiredLicense = LicenseManager(directory: expiredDir, useKeychain: false,
-                                        now: { Date().addingTimeInterval(-20 * 86400) }, deviceIDProvider: { "SELF-TEST" })
-    _ = await expiredLicense.loadOrStart()
-    // Re-load with the real current clock: more than 15 days have elapsed since the fake first launch.
-    let gateLicense = LicenseManager(directory: expiredDir, useKeychain: false, now: { Date() }, deviceIDProvider: { "SELF-TEST" })
-    let gateEngine = try OrbitEngine(config: StagingConfig(supportDirectory: expiredDir, homeDirectory: fx.root),
-                                     store: expiredStore, license: gateLicense)
-    do {
-        _ = try await gateEngine.executeBatch(BatchRemovalRequest(kind: .largeFile, title: "blocked",
-                                                                  targets: [RemovalTarget(name: "big3.bin", url: f3, size: size(f3), category: .other)]),
-                                              installed: [], policy: policy, onUpdate: { _ in })
-        throw TestFailure(message: "expired license must block execution", file: #file, line: #line)
-    } catch EngineError.licenseExpired {
-        try expect(FileManager.default.fileExists(atPath: f3.path), "file untouched when license expired")
-    }
 }
 
 private func testPermissionDeniedClassificationAndBatchSkip() async throws {
@@ -632,8 +499,7 @@ private func testPermissionDeniedClassificationAndBatchSkip() async throws {
     try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
     let config = StagingConfig(supportDirectory: support, homeDirectory: fx.root)
     let store = try LocalStore(directory: support)
-    let license = LicenseManager(directory: support, useKeychain: false, now: { Date() }, deviceIDProvider: { "SELF-TEST-PERM" })
-    let engine = try OrbitEngine(config: config, store: store, license: license)
+    let engine = try OrbitEngine(config: config, store: store)
     let policy = SafetyPolicy(rules: fx.rules, extraRoots: [fx.root.path])
     let fm = FileManager.default
 
@@ -684,8 +550,7 @@ private func testPermissionPromptRetryContinuesBatch() async throws {
     try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
     let config = StagingConfig(supportDirectory: support, homeDirectory: fx.root)
     let store = try LocalStore(directory: support)
-    let license = LicenseManager(directory: support, useKeychain: false, now: { Date() }, deviceIDProvider: { "SELF-TEST-RETRY" })
-    let engine = try OrbitEngine(config: config, store: store, license: license)
+    let engine = try OrbitEngine(config: config, store: store)
     let policy = SafetyPolicy(rules: fx.rules, extraRoots: [fx.root.path])
     let fm = FileManager.default
 
@@ -734,9 +599,8 @@ private func testAppBundlePermissionSkipsAsAdminRequiredWithoutPrompt() async th
     try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
     let config = StagingConfig(supportDirectory: support, homeDirectory: fx.root)
     let store = try LocalStore(directory: support)
-    let license = LicenseManager(directory: support, useKeychain: false, now: { Date() }, deviceIDProvider: { "SELF-TEST-ADMIN" })
     let denyAdmin = DenyAdminMover()
-    let engine = try OrbitEngine(config: config, store: store, license: license, adminMover: denyAdmin)
+    let engine = try OrbitEngine(config: config, store: store, adminMover: denyAdmin)
     let policy = SafetyPolicy(rules: fx.rules, extraRoots: [fx.root.path])
     let fm = FileManager.default
 
@@ -827,7 +691,6 @@ private func testAdminElevationStagesAndDeletesProtectedAppBundle() async throws
     try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
     let config = StagingConfig(supportDirectory: support, homeDirectory: fx.root)
     let store = try LocalStore(directory: support)
-    let license = LicenseManager(directory: support, useKeychain: false, now: { Date() }, deviceIDProvider: { "SELF-TEST-ELEVATE" })
     let fm = FileManager.default
 
     let openDir = fx.root.appendingPathComponent("open", isDirectory: true)
@@ -844,7 +707,7 @@ private func testAdminElevationStagesAndDeletesProtectedAppBundle() async throws
     defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: lockedDir.path) }
 
     let mover = UnlockingAdminMover(lockedParent: lockedDir)
-    let engine = try OrbitEngine(config: config, store: store, license: license, adminMover: mover)
+    let engine = try OrbitEngine(config: config, store: store, adminMover: mover)
     let policy = SafetyPolicy(rules: fx.rules, extraRoots: [fx.root.path])
     let targets = [
         RemovalTarget(name: "residue.plist", url: okFile, size: FileUtil.allocatedSize(okFile), category: .other),
@@ -868,7 +731,6 @@ private func testAdminElevationDeclinedSkipsBundleOnly() async throws {
     try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
     let config = StagingConfig(supportDirectory: support, homeDirectory: fx.root)
     let store = try LocalStore(directory: support)
-    let license = LicenseManager(directory: support, useKeychain: false, now: { Date() }, deviceIDProvider: { "SELF-TEST-DECLINE" })
     let fm = FileManager.default
     let lockedDir = fx.root.appendingPathComponent("locked", isDirectory: true)
     try fm.createDirectory(at: lockedDir, withIntermediateDirectories: true)
@@ -878,7 +740,7 @@ private func testAdminElevationDeclinedSkipsBundleOnly() async throws {
     defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: lockedDir.path) }
 
     let mover = DenyAdminMover()
-    let engine = try OrbitEngine(config: config, store: store, license: license, adminMover: mover)
+    let engine = try OrbitEngine(config: config, store: store, adminMover: mover)
     let policy = SafetyPolicy(rules: fx.rules, extraRoots: [fx.root.path])
     let report = try await engine.executeBatch(BatchRemovalRequest(kind: .uninstall, title: "Admin decline test",
                                                                     targets: [RemovalTarget(name: "Protected.app", url: fakeApp,
@@ -922,7 +784,6 @@ private func testAdminElevationStagesAndRemovesSystemLevelResidue() async throws
     try fm.createDirectory(at: support, withIntermediateDirectories: true)
     let config = StagingConfig(supportDirectory: support, homeDirectory: fx.root)
     let store = try LocalStore(directory: support)
-    let license = LicenseManager(directory: support, useKeychain: false, now: { Date() }, deviceIDProvider: { "SELF-TEST-SYS-ADMIN" })
     let lockedParent = fx.root.appendingPathComponent("Library/LaunchDaemons", isDirectory: true)
     try fm.createDirectory(at: lockedParent, withIntermediateDirectories: true)
     let plist = lockedParent.appendingPathComponent("com.acme.demo.plist")
@@ -934,7 +795,7 @@ private func testAdminElevationStagesAndRemovesSystemLevelResidue() async throws
     defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: lockedParent.path) }
 
     let mover = RootSystemAdminMover(lockedParent: lockedParent)
-    let engine = try OrbitEngine(config: config, store: store, license: license, adminMover: mover)
+    let engine = try OrbitEngine(config: config, store: store, adminMover: mover)
     let policy = SafetyPolicy(rules: fx.rules, extraRoots: [fx.root.path])
     let targets = [
         RemovalTarget(name: "com.acme.demo.plist", url: plist, size: FileUtil.allocatedSize(plist),
@@ -1011,7 +872,6 @@ private func testDuplicateBundleIDUninstallCleansResiduesEndToEnd() async throws
     try fm.createDirectory(at: support, withIntermediateDirectories: true)
     let config = StagingConfig(supportDirectory: support, homeDirectory: fx.root)
     let store = try LocalStore(directory: support)
-    let license = LicenseManager(directory: support, useKeychain: false, now: { Date() }, deviceIDProvider: { "SELF-TEST-SHARED-VERIFY" })
     let bid = "com.acme.dupdemo"
     let appAURL = fx.root.appendingPathComponent("Applications/Acme Demo.app", isDirectory: true)
     let appBURL = fx.root.appendingPathComponent("Applications/Acme Demo 2.app", isDirectory: true)
@@ -1027,7 +887,7 @@ private func testDuplicateBundleIDUninstallCleansResiduesEndToEnd() async throws
     let index = makeSharedBundleIndex(container: container, prefs: prefs, bundleID: bid)
     let installed = [appA, appB]
     let policy = SafetyPolicy(rules: fx.rules, extraRoots: [fx.root.path])
-    let engine = try OrbitEngine(config: config, store: store, license: license)
+    let engine = try OrbitEngine(config: config, store: store)
     let (plan, _) = await engine.plan(for: appB, installed: installed, index: index, policy: policy, deepCleanEnabled: true)
     let selected = plan.selectedItems
     try expect(selected.contains { $0.url.standardizedFileURL.path == appBURL.standardizedFileURL.path }, "app bundle selected")
@@ -1055,7 +915,6 @@ private func testUninstallVerifyIgnoresUserUncheckedResidue() async throws {
     try fm.createDirectory(at: support, withIntermediateDirectories: true)
     let config = StagingConfig(supportDirectory: support, homeDirectory: fx.root)
     let store = try LocalStore(directory: support)
-    let license = LicenseManager(directory: support, useKeychain: false, now: { Date() }, deviceIDProvider: { "SELF-TEST-UNCHECKED" })
     let bid = "com.acme.dupdemo"
     let appURL = fx.root.appendingPathComponent("Applications/Acme Demo 2.app", isDirectory: true)
     try fm.createDirectory(at: appURL.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
@@ -1067,7 +926,7 @@ private func testUninstallVerifyIgnoresUserUncheckedResidue() async throws {
     let index = makeSharedBundleIndex(container: container, prefs: prefs, bundleID: bid)
     let installed = [app]
     let policy = SafetyPolicy(rules: fx.rules, extraRoots: [fx.root.path])
-    let engine = try OrbitEngine(config: config, store: store, license: license)
+    let engine = try OrbitEngine(config: config, store: store)
     let (plan, _) = await engine.plan(for: app, installed: installed, index: index, policy: policy, deepCleanEnabled: true)
     let appItem = try require(plan.items.first(where: { $0.isMandatory }), "mandatory app bundle present")
     try expect(plan.selectedItems.contains { $0.url.standardizedFileURL.path == container.standardizedFileURL.path },
@@ -1220,13 +1079,9 @@ await runCase("SafetyPolicy symlink, hard-block, whitelist and scope checks") { 
 await runCase("CrashGuard denies Apple components and in-use files") { try await testCrashGuard() }
 await runCase("StagingKeeper stage → rollback → conflict → commit lifecycle") { try await testStagingTransaction() }
 await runCase("StagingKeeper not-found error and single-transaction lock") { try await testStagingErrorsAndLock() }
-await runCase("LicenseManager 15-day trial and expiry gate") { try await testLicenseTrial() }
-await runCase("LicenseManager clock rollback detection and tamper fallback") { try await testLicenseClockRollback() }
-await runCase("LicenseManager offline activation (demo code, bad codes, restart)") { try await testLicenseActivation() }
-await runCase("LicenseManager device-bound activation code") { try await testDeviceBoundLicense() }
 await runCase("LargeFileScanner classification, threshold, tags and whitelist") { try await testLargeFiles() }
 await runCase("Byte formatting and squarified treemap layout") { try await testFormattingAndTreemap() }
-await runCase("OrbitEngine.executeBatch end-to-end commit, history and license gate") { try await testEngineBatchEndToEnd() }
+await runCase("OrbitEngine.executeBatch end-to-end commit and history") { try await testEngineBatchEndToEnd() }
 await runCase("History 180-day retention, clear guard and system config snapshot") { try await testHistoryRetentionAndSystemConfig() }
 await runCase("Permission-denied staging skips without circuit break") { try await testPermissionDeniedClassificationAndBatchSkip() }
 await runCase("Permission prompt retry continues and commits after grant") { try await testPermissionPromptRetryContinuesBatch() }

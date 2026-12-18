@@ -14,18 +14,11 @@ public struct ExecOverlay: View {
         self.palette = palette
     }
 
-    private var dayCount: Int {
-        switch model.license.state {
-        case .trial(let d, _): return d
-        default: return 0
-        }
-    }
-
     private var stageMessage: String {
         if !model.execMessage.isEmpty { return model.execMessage }
         switch model.execStage {
         case .gate:
-            return model.tf("exec.gate", dayCount)
+            return model.t("exec.gate")
         case .preflight:
             return model.t("exec.preflight")
         case .quitApp:

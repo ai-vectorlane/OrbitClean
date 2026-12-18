@@ -751,7 +751,7 @@ public struct JournalEntry: Sendable {
 }
 
 public enum AuditAction: String, Codable, Sendable {
-    case stage, commit, rollback, block, skip, bootout, tccReset, pluginUnregister, license, purchase, scan
+    case stage, commit, rollback, block, skip, bootout, tccReset, pluginUnregister, scan
 }
 
 // MARK: - Scan progress
@@ -823,51 +823,3 @@ public struct RulePack: Sendable {
     }
 }
 
-// MARK: - Licensing
-
-public enum LicenseState: Equatable, Sendable {
-    case trial(remainingDays: Int, expiresAt: Date)
-    case licensed(plan: String)
-    case expired(expiredAt: Date)
-
-    public var canExecute: Bool {
-        switch self {
-        case .trial, .licensed: return true
-        case .expired: return false
-        }
-    }
-    public var isLicensed: Bool { if case .licensed = self { return true }; return false }
-    public var isExpired: Bool { if case .expired = self { return true }; return false }
-    public var remainingDays: Int? { if case .trial(let d, _) = self { return d }; return nil }
-    public var trialExpiresAt: Date? { if case .trial(_, let e) = self { return e }; return nil }
-}
-
-public struct LicenseSnapshot: Sendable, Equatable {
-    public var state: LicenseState
-    public var firstLaunchAt: Date
-    public var expiresAt: Date
-    public var maxSeenAt: Date
-    public var deviceID: String
-    public var clockAnomaly: Bool
-    public init(state: LicenseState, firstLaunchAt: Date, expiresAt: Date, maxSeenAt: Date, deviceID: String, clockAnomaly: Bool = false) {
-        self.state = state; self.firstLaunchAt = firstLaunchAt; self.expiresAt = expiresAt
-        self.maxSeenAt = maxSeenAt; self.deviceID = deviceID; self.clockAnomaly = clockAnomaly
-    }
-}
-
-public enum LicenseError: Error, LocalizedError, Equatable {
-    case invalidFormat
-    case invalidSignature
-    case deviceMismatch
-    case noPurchaseFound
-    case corruptedState
-    public var errorDescription: String? {
-        switch self {
-        case .invalidFormat: return "invalidFormat"
-        case .invalidSignature: return "invalidSignature"
-        case .deviceMismatch: return "deviceMismatch"
-        case .noPurchaseFound: return "noPurchaseFound"
-        case .corruptedState: return "corruptedState"
-        }
-    }
-}

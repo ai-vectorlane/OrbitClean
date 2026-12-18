@@ -383,9 +383,9 @@ public struct LargeFilesView: View {
             Button {
                 model.requestDeleteFiles()
             } label: {
-                Text(model.canExecute ? (model.selectedFiles.isEmpty ? model.t("files.delete") : "\(model.t("files.delete")) · \(ByteFormat.size(model.selectedFilesBytes))") : model.t("files.buy"))
+                Text(model.selectedFiles.isEmpty ? model.t("files.delete") : "\(model.t("files.delete")) · \(ByteFormat.size(model.selectedFilesBytes))")
             }
-            .buttonStyle(OrbitButtonStyle(kind: model.canExecute ? .danger : .secondary, palette: palette))
+            .buttonStyle(OrbitButtonStyle(kind: .danger, palette: palette))
             .disabled(model.selectedFiles.isEmpty)
             .opacity(model.selectedFiles.isEmpty ? 0.5 : 1)
         }

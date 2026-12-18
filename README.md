@@ -1,6 +1,6 @@
 # OrbitClean（星轨清理）
 
-面向 macOS 14+ 的原生 SwiftUI 应用：卸载应用、清理大文件、扫描孤立残留。
+面向 macOS 14+ 的原生 SwiftUI 免费开源应用：卸载应用、清理大文件、扫描孤立残留。全部功能永久免费，无内购、订阅或功能限制。
 所有扫描、匹配、签名校验与删除事务都在本机完成，文件路径与内容不会离开这台 Mac。
 
 设计依据：`docs/design.md`（设计方案 v1.3）、`docs/req.md`（需求文档 v1.3）以及高保真交互原型 `../prototype/orbitclean-prototype.html`。
@@ -12,7 +12,7 @@
 ```bash
 cd OrbitClean
 
-# 1. 运行自测（31 组用例：匹配信号、护栏、暂存→回滚→提交、授权门禁、树图布局、端到端批量事务、历史保留与系统配置快照、权限不足跳过不熔断、授权后继续清理、应用包管理员权限不足不误触 FDA 提示、同 bundle ID 多副本列表标识唯一与共享残留保护、管理员授权后暂存并移除 root 应用包、卸载校验仅覆盖本次勾选目标（未勾选残留不误熔断）、同 bundle ID 副本彻底卸载、管理员授权清理系统级残留、root 所有暂存项提交时管理员兜底删除与失败保留重试、中断恢复后关闭 inProgress 历史、自身数据永不作为孤立残留且彻底删除不会退出自身等）
+# 1. 运行自测（27 组用例：匹配信号、护栏、暂存→回滚→提交、树图布局、端到端批量事务、历史保留与系统配置快照、权限不足跳过不熔断、授权后继续清理、应用包管理员权限不足不误触 FDA 提示、同 bundle ID 多副本列表标识唯一与共享残留保护、管理员授权后暂存并移除 root 应用包、卸载校验仅覆盖本次勾选目标（未勾选残留不误熔断）、同 bundle ID 副本彻底卸载、管理员授权清理系统级残留、root 所有暂存项提交时管理员兜底删除与失败保留重试、中断恢复后关闭 inProgress 历史、自身数据永不作为孤立残留且彻底删除不会退出自身等）
 swift run --disable-sandbox OrbitSelfTest
 
 # 2. 调试构建并直接启动
@@ -32,7 +32,7 @@ open /Applications/OrbitClean.app   # dist/OrbitClean.app 是指向它的符号�
 
 | 目标 | 路径 | 职责 |
 | --- | --- | --- |
-| `OrbitKit` | `Sources/OrbitKit` | 纯值类型领域模型：`AppRecord`、`ResidueItem`、`RemovalPlan`、`UninstallReport`、`HistoryRecord`、`LicenseState`、`ByteFormat` 等，无 UI 依赖 |
+| `OrbitKit` | `Sources/OrbitKit` | 纯值类型领域模型：`AppRecord`、`ResidueItem`、`RemovalPlan`、`UninstallReport`、`HistoryRecord`、`ByteFormat` 等，无 UI 依赖 |
 | `OrbitCore` | `Sources/OrbitCore` | 引擎与安全内核（不依赖 SwiftUI） |
 | `OrbitUI` | `Sources/OrbitUI` | 设计系统、`@Observable AppModel`、六个页面与弹层 |
 | `OrbitCleanApp` | `Sources/OrbitCleanApp` | 应用入口、窗口与菜单快捷键 |
@@ -51,7 +51,6 @@ open /Applications/OrbitClean.app   # dist/OrbitClean.app 是指向它的符号�
 - `Removal/StagingKeeper`：同卷 POSIX `rename` 进入 `~/Library/Application Support/OrbitClean/Staging/<txnID>`（0700）或外接卷 `.OrbitCleanStaging`；`TransactionLock`（flock）单事务互斥；提交前可回滚（原路径冲突保留 `name (restored).ext`，绝不覆盖）；`commitStarted` 落盘后永久删除暂存内容，不进废纸篓。暂存不可用即跳过，绝不降级为直接 unlink。
 - `Removal/DeletionExecutor`：`gate → preflight → quitApp → unbind → stage → postActions → verify → commit`；执行期复核护栏与占用，连续 3 项失败、护栏拦截、健康哨兵异常或验证残留时整批熔断回滚并写入历史；每 4 项做一次健康检查。
 - `Removal/StagingKeeper.HealthSentinel`：关键进程（WindowServer / loginwindow / Finder / Dock）与用户卷可写性检查。
-- `Licensing/LicenseManager`：首次启动自动开启 15 天全功能试用；状态文件 `license.json` 用 Ed25519 本地密钥包裹（可选 Keychain 备份）；`maxSeenAt` 单调时钟防回拨，回拨超过 24h 标记 `clockAnomaly` 且不延长试用；离线激活码格式 `OC1.<base64url(payload)>.<base64url(Ed25519 签名)>`，支持设备绑定或 `deviceId:"*"`。执行入口在引擎层再次检查授权，到期抛 `EngineError.licenseExpired`。
 - `Store/LocalStore`：SQLite（WAL）表 `uninstall_history`、`staging_entry`、`runtime_action_log`、`removal_journal`、`scan_cache`、`whitelist`、`audit_log`；审计日志 `audit.jsonl` 保留 30 天并可在设置页导出。历史保留最近 500 条或 180 天（超出自动裁剪，进行中的事务记录永不裁剪）；存在未提交事务或「进行中」记录时拒绝清空历史。
 - `Utilities/SystemConfigInspector`：为被跳过的系统级对象记录原始配置（Label、ProgramArguments、bundleID、TeamID），写入历史明细，仅供展示与人工重建，不会自动重放。
 - `Utilities/FileUtil.allocatedSize`：基于 `lstat/readdir` 的快速分配大小统计（不跟随符号链接、跳过隐藏项与 bundle 内部）；深度索引扫描按条目并发、应用清点按应用并发。
@@ -73,20 +72,10 @@ open /Applications/OrbitClean.app   # dist/OrbitClean.app 是指向它的符号�
 3. **大文件**：范围标签（支持添加/移除目录，简短名称 + 悬停显示完整路径）、阈值滑块 + 「自定义…」输入框、类型筛选、排序菜单（大小 / 修改时间 / 名称 / 类型）、树图/列表切换、树图 hover 提示、列表行显示最后访问时间与 Finder 定位、批量选择条、仅云端/应用包不可选。
 4. **孤立残留**：说明卡、仅看高置信度开关、列表与批量操作条；卸载成功后会做残留自检，命中的高置信残留可一键「继续清理」。
 5. **清理历史**：只读时间线、展开明细（运行项结果、被拦截项与原因、系统级对象原始配置）、导出审计日志、清空历史（存在未完成事务时拒绝）。
-6. **设置**：外观（深空暗色/浅色/跟随系统）、语言（简体中文 / English 即时切换）、菜单栏小组件开关、减弱动态效果、大文件默认阈值与默认扫描范围管理、删除方式只读说明、完全磁盘访问引导、深度清理、白名单管理、审计日志导出、15 天试用 / 买断授权卡、离线激活、恢复购买、匿名统计开关、许可与隐私（协议与隐私政策弹层）、版本检查。
+6. **设置**：外观（深空暗色/浅色/跟随系统）、语言（简体中文 / English 即时切换）、菜单栏小组件开关、减弱动态效果、大文件默认阈值与默认扫描范围管理、删除方式只读说明、完全磁盘访问引导、深度清理、白名单管理、免费开源说明、审计日志导出、匿名统计开关、开源许可与隐私（弹层）、版本检查。
 7. **结果页**：成功态显示释放空间、双指标与「查看历史」；卸载后自检发现残留时提供「继续清理」（跳转到孤立残留页并选中这些项）；回滚/中止态显示已生效的解绑项、未执行项与熔断原因。
-8. **试用到期提醒**：免费试用到期当天在顶部出现一次性、可关闭的非阻断横幅（侧栏许可卡同步显示剩余天数/已到期）。
-
-其他：执行中全屏进度（步骤条 + 当前条目）、结果页双指标（文件残留 0 / 运行注册残留 0）与熔断回滚态、中断事务恢复弹层、侧栏授权卡三态（试用中 / 已激活 / 已到期）、Toast 提示。全局支持减弱动态效果；关键控件补充了无障碍标签。
+其他：执行中全屏进度（步骤条 + 当前条目）、结果页双指标（文件残留 0 / 运行注册残留 0）与熔断回滚态、中断事务恢复弹层、Toast 提示。全局支持减弱动态效果；关键控件补充了无障碍标签。
 快捷键：`⌘1–5` 切换页面，`⌘,` 设置，`⌘F` / `⌘K` 聚焦搜索，`⌘R` 重新分析，`⌘E` 导出审计日志。
-
-## 演示激活码
-
-离线激活弹层提供「填入演示激活码」按钮，内容与 `LicenseManager.demoActivationCode` 一致（payload 中 `deviceId` 为 `*`，公钥为随包内置的 Ed25519 公钥，仅用于演示完整激活流程）：
-
-```
-OC1.eyJ2IjoxLCJwbGFuIjoicHJvIiwiZGV2aWNlSWQiOiIqIiwiaXNzdWVkQXQiOjE3OTc1MDk0NzMsIm5vdGUiOiJkZW1vIn0.aZUoTWIkZt4NQTv4ucrG85VfD-Z9VUD76LNjLzcuWth-s9R4y7SovoQoM5VbPDztoMRB8k9CK2k7yKOzcJO2Aw
-```
 
 ## 已知限制
 
@@ -100,4 +89,4 @@ OC1.eyJ2IjoxLCJwbGFuIjoicHJvIiwiZGV2aWNlSWQiOiIqIiwiaXNzdWVkQXQiOjE3OTc1MDk0NzMs
 - **同一 bundle ID 的多个副本**：例如 `WeChat.app` 与 `WeChat 2.app` 共用 `com.tencent.xinWeChat`。列表用「bundleID@路径」区分两行；这些残留按该 bundle ID 归属正常勾选并彻底删除，确保卸载删干净（注意：同一 bundle ID 的另一个副本也会用到这些容器/偏好设置，删除后其数据一并清除）；仅当其他同 bundle ID 副本仍存在时跳过按 bundle ID 生效的 `tccutil reset`，避免连带清掉另一个副本的隐私授权。真正跨应用共享的宿主目录（如厂商公共目录、多应用共用的收据文件）仍保持「共享」不可删除。
 - **菜单栏小组件**：设置中的开关仅持久化偏好，当前版本未实现 `MenuBarExtra` 面板。
 - **「检查更新」**：离线演示，返回「已是最新版本」提示，不访问网络。
-- **自测**：CLT 环境不含 XCTest，使用 `swift run --disable-sandbox OrbitSelfTest` 运行（当前 31 组用例全部通过）；完整 Xcode 环境同样可直接运行该自测目标。真机验收项（20 款应用残留 0 回归、10 类深度对象实机、重启回归、FR-SAFE-13 等）未在本环境验证。
+- **自测**：CLT 环境不含 XCTest，使用 `swift run --disable-sandbox OrbitSelfTest` 运行（当前 27 组用例全部通过）；完整 Xcode 环境同样可直接运行该自测目标。真机验收项（20 款应用残留 0 回归、10 类深度对象实机、重启回归、FR-SAFE-13 等）未在本环境验证。

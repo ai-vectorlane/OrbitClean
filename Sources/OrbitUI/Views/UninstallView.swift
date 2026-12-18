@@ -569,7 +569,6 @@ public struct UninstallView: View {
         let selected = plan.selectedCount
         let regs = plan.runtimeSelectedCount
         let total = plan.totalSize
-        let canExec = model.canExecute
         return HStack(alignment: .center, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
                 (
@@ -595,9 +594,9 @@ public struct UninstallView: View {
             Button {
                 model.requestUninstall()
             } label: {
-                Text(canExec ? "\(model.t("uninstall.btn")) · \(ByteFormat.size(total))" : model.t("uninstall.btnBuy"))
+                Text("\(model.t("uninstall.btn")) · \(ByteFormat.size(total))")
             }
-            .buttonStyle(OrbitButtonStyle(kind: canExec ? .primary : .secondary, palette: palette))
+            .buttonStyle(OrbitButtonStyle(kind: .primary, palette: palette))
             .disabled(selected == 0 || model.planLoading)
             .opacity(selected == 0 ? 0.5 : 1)
             .fixedSize()

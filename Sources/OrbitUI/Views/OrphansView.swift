@@ -273,9 +273,9 @@ public struct OrphansView: View {
             Button {
                 model.requestDeleteOrphans()
             } label: {
-                Text(model.canExecute ? (model.selectedOrphans.isEmpty ? model.t("orphans.delete") : "\(model.t("orphans.delete")) · \(ByteFormat.size(model.selectedOrphansBytes))") : model.t("files.buy"))
+                Text(model.selectedOrphans.isEmpty ? model.t("orphans.delete") : "\(model.t("orphans.delete")) · \(ByteFormat.size(model.selectedOrphansBytes))")
             }
-            .buttonStyle(OrbitButtonStyle(kind: model.canExecute ? .danger : .secondary, palette: palette))
+            .buttonStyle(OrbitButtonStyle(kind: .danger, palette: palette))
             .disabled(model.selectedOrphans.isEmpty)
             .opacity(model.selectedOrphans.isEmpty ? 0.5 : 1)
         }

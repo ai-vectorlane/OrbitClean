@@ -22,7 +22,7 @@ public struct SettingsView: View {
                 generalCard
                 filesCard
                 safetyCard
-                licenseCard
+                aboutCard
                 privacyCard
             }
             .padding(.horizontal, 28)
@@ -191,17 +191,13 @@ public struct SettingsView: View {
         .glassCard(palette: palette, padding: 0)
     }
 
-    // MARK: License
+    // MARK: About (free & open source)
 
-    private var licenseCard: some View {
+    private var aboutCard: some View {
         VStack(spacing: 0) {
-            licenseSummaryRow
-            rowDivider()
-            expireRow
-            rowDivider()
-            devicesRow
-            rowDivider()
-            buyRow
+            setRow(model.t("settings.free"), model.t("settings.freeDesc")) {
+                OrbitTag(text: model.t("settings.freeTag"), color: palette.green, palette: palette)
+            }
             rowDivider()
             setRow(model.t("settings.analytics"), model.t("settings.analyticsDesc")) {
                 OrbitToggle(isOn: Binding(get: { model.settings.analyticsEnabled }, set: { model.settings.analyticsEnabled = $0 }), palette: palette)
@@ -210,66 +206,6 @@ public struct SettingsView: View {
             versionRow
         }
         .glassCard(palette: palette, padding: 0)
-    }
-
-    private var licenseSummaryRow: some View {
-        let state = model.license.state
-        return setRow(model.t("settings.license"), licenseSummaryDesc) {
-            switch state {
-            case .trial(let days, _):
-                OrbitTag(text: model.tf("settings.licenseTagTrial", days), color: palette.amber, palette: palette)
-            case .licensed:
-                OrbitTag(text: model.t("settings.licenseTagLicensed"), color: palette.green, palette: palette)
-            case .expired:
-                OrbitTag(text: model.t("settings.licenseTagExpired"), color: palette.red, palette: palette)
-            }
-        }
-    }
-
-    private var licenseSummaryDesc: String {
-        switch model.license.state {
-        case .trial: return model.t("settings.licenseDescTrial")
-        case .licensed: return model.t("settings.licenseDescLicensed")
-        case .expired: return model.t("settings.licenseDescExpired")
-        }
-    }
-
-    private var expireRow: some View {
-        let date = DateText.timestamp(model.license.expiresAt, language: model.lang)
-        let desc: String
-        switch model.license.state {
-        case .trial: desc = model.tf("settings.expireTrial", date)
-        case .licensed: desc = model.t("settings.expireLicensed")
-        case .expired: desc = model.tf("settings.expireExpired", date)
-        }
-        return setRow(model.t("settings.expire"), desc) { EmptyView() }
-    }
-
-    private var devicesRow: some View {
-        let desc = model.license.state.isLicensed ? model.t("settings.devicesLicensed") : model.t("settings.devicesTrial")
-        return setRow(model.t("settings.devices"), desc) { EmptyView() }
-    }
-
-    private var buyRow: some View {
-        setRow(model.t("settings.buy"), model.t("settings.buyDesc")) {
-            HStack(spacing: 8) {
-                Button {
-                    model.sheet = .activation
-                } label: { Text(model.t("settings.offline")) }
-                    .buttonStyle(OrbitButtonStyle(kind: .small, palette: palette))
-                Button {
-                    model.restorePurchase()
-                } label: { Text(model.t("settings.restore")) }
-                    .buttonStyle(OrbitButtonStyle(kind: .small, palette: palette))
-                if !model.license.state.isLicensed {
-                    Button {
-                        model.sheet = .paywall
-                    } label: { Text(model.t("settings.buyNow")) }
-                        .buttonStyle(OrbitButtonStyle(kind: .primary, palette: palette))
-                }
-            }
-            .fixedSize()
-        }
     }
 
     private var versionRow: some View {
