@@ -26,7 +26,7 @@ public actor AppInventory {
     }
 
     public func scan(progress: (@Sendable (AppScanProgress) -> Void)? = nil) -> [AppRecord] {
-        let roots = ["/Applications", NSHomeDirectory() + "/Applications", NSHomeDirectory() + "/Applications/Setapp", "/Applications/Setapp"]
+        let roots = ["/Applications", "/System/Applications", "/System/Applications/Utilities", NSHomeDirectory() + "/Applications", NSHomeDirectory() + "/Applications/Setapp", "/Applications/Setapp"]
         let receiptResult = ProcessRunner.run("/usr/sbin/pkgutil", ["--pkgs"], timeout: 5)
         let receiptIDs = Set(receiptResult.stdout.split(separator: "\n").map { String($0).trimmingCharacters(in: .whitespaces) })
         let running = runningBundleIDs()
@@ -87,10 +87,9 @@ public actor AppInventory {
             ?? (info["CFBundleName"] as? String)
             ?? url.deletingPathExtension().lastPathComponent
         let version = (info["CFBundleShortVersionString"] as? String) ?? (info["CFBundleVersion"] as? String)
-        let size = FileUtil.allocatedSize(url, includePackages: true)
-
         var source: InstallSource = .thirdParty
-        if FileUtil.exists(url.appendingPathComponent("Contents/_MASReceipt/receipt")) { source = .appStore }
+        if url.path.hasPrefix("/System/") { source = .system }
+        else if FileUtil.exists(url.appendingPathComponent("Contents/_MASReceipt/receipt")) { source = .appStore }
         else if url.path.contains("/Setapp/") { source = .setapp }
         else if let bid, receiptIDs.contains(bid) { source = .pkg }
 
@@ -101,6 +100,10 @@ public actor AppInventory {
         if source == .system { isProtected = true }
         // Never allow uninstalling OrbitClean itself.
         if url.path == Bundle.main.bundleURL.path || bid == Bundle.main.bundleIdentifier { isProtected = true }
+
+        // System/protected bundles are shown with a lock and can never be removed, so skip
+        // their potentially expensive recursive size calculation.
+        let size = isProtected ? 0 : FileUtil.allocatedSize(url, includePackages: true)
 
         // Last used: Spotlight first, then executable access date as an estimate.
         var lastUsed: Date?

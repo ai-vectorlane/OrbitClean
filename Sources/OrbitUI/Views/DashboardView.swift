@@ -65,7 +65,7 @@ public struct DashboardView: View {
     private var header: some View {
         HStack(alignment: .center, spacing: 16) {
             VStack(alignment: .leading, spacing: 6) {
-                Text("\(greeting)，\(L10n.userName)")
+                Text(greeting)
                     .font(.system(size: 26, weight: .semibold))
                     .foregroundStyle(palette.text)
                 if model.dashboardScanning {
