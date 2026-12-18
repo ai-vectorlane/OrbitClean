@@ -14,3 +14,6 @@ DerivedData/
 
 # Local test / trace output
 *.log
+
+# Local self-signed code-signing identity (keeps TCC FDA grants across rebuilds)
+.signing/

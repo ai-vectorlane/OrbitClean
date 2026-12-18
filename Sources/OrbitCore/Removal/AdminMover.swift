@@ -1,11 +1,27 @@
 import Foundation
 import Security
 
-/// Moves a protected item (typically a root-owned `.app` bundle in /Applications) into the
-/// transaction staging directory with administrator privileges. The system shows the standard
-/// macOS administrator password dialog; cancelling it returns `false` and the item is skipped.
+/// Runs privileged file operations with administrator authorization.
+/// The system shows the standard macOS administrator password dialog; cancelling it returns `false`
+/// and the caller skips the item without failing the transaction.
 public protocol AdminMoving: Sendable {
+    /// Move an item into staging and hand ownership of the staged copy to the current user.
     func move(from source: URL, to destination: URL) async -> Bool
+    /// Move an item into staging while preserving its original ownership (used for root-owned
+    /// system components that must be restored as root on rollback and deleted as root on commit).
+    func movePreservingOwnership(from source: URL, to destination: URL) async -> Bool
+    /// Permanently delete a root-owned staged item.
+    func remove(_ url: URL) async -> Bool
+    /// Run a privileged tool (for example `launchctl bootout system/<label>`).
+    func run(_ executable: String, arguments: [String]) async -> Bool
+}
+
+public extension AdminMoving {
+    func movePreservingOwnership(from source: URL, to destination: URL) async -> Bool {
+        await move(from: source, to: destination)
+    }
+    func remove(_ url: URL) async -> Bool { false }
+    func run(_ executable: String, arguments: [String]) async -> Bool { false }
 }
 
 public final class AdminMover: AdminMoving, @unchecked Sendable {
@@ -23,25 +39,52 @@ public final class AdminMover: AdminMoving, @unchecked Sendable {
     }
 
     public func move(from source: URL, to destination: URL) async -> Bool {
+        await runAsync { [self] in
+            let uid = getuid()
+            let gid = getgid()
+            let ok = self.execute(script: "/bin/mv \"$1\" \"$2\" && /usr/sbin/chown -R \(uid):\(gid) \"$2\"",
+                                  arguments: [source.path, destination.path])
+            return ok && FileManager.default.fileExists(atPath: destination.path)
+                && !FileManager.default.fileExists(atPath: source.path)
+        }
+    }
+
+    public func movePreservingOwnership(from source: URL, to destination: URL) async -> Bool {
+        await runAsync { [self] in
+            let ok = self.execute(script: "/bin/mv \"$1\" \"$2\"", arguments: [source.path, destination.path])
+            return ok && FileManager.default.fileExists(atPath: destination.path)
+                && !FileManager.default.fileExists(atPath: source.path)
+        }
+    }
+
+    public func remove(_ url: URL) async -> Bool {
+        await runAsync { [self] in
+            let ok = self.execute(script: "/bin/rm -rf \"$1\"", arguments: [url.path])
+            return ok && !FileManager.default.fileExists(atPath: url.path)
+        }
+    }
+
+    public func run(_ executable: String, arguments: [String]) async -> Bool {
+        await runAsync { [self] in
+            self.execute(script: "tool=\"$1\"; shift; exec \"$tool\" \"$@\"", arguments: [executable] + arguments)
+        }
+    }
+
+    private func runAsync(_ work: @escaping @Sendable () -> Bool) async -> Bool {
         await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
-            DispatchQueue.global(qos: .userInitiated).async { [self] in
-                cont.resume(returning: self.moveSync(from: source, to: destination))
+            DispatchQueue.global(qos: .userInitiated).async {
+                cont.resume(returning: work())
             }
         }
     }
 
-    private func moveSync(from source: URL, to destination: URL) -> Bool {
+    private func execute(script: String, arguments: [String]) -> Bool {
         lock.lock()
         defer { lock.unlock() }
 
-        let auth = ensureAuthorization()
-        guard let auth else { return false }
-
-        let uid = getuid()
-        let gid = getgid()
-        // Use positional arguments so spaces / quotes in app names are handled safely.
-        let script = "/bin/mv \"$1\" \"$2\" && /usr/sbin/chown -R \(uid):\(gid) \"$2\""
-        let argvStrings = ["-c", script, "orbitclean-admin-move", source.path, destination.path]
+        guard let auth = ensureAuthorization() else { return false }
+        // Use positional arguments so spaces / quotes in paths are handled safely.
+        let argvStrings = ["-c", script, "orbitclean-admin"] + arguments
         let count = argvStrings.count
         // C argv must be NULL-terminated; Swift imports the parameter as non-optional pointers.
         let raw = UnsafeMutableRawPointer.allocate(byteCount: (count + 1) * MemoryLayout<UnsafeMutablePointer<CChar>?>.stride,
@@ -71,9 +114,7 @@ public final class AdminMover: AdminMoving, @unchecked Sendable {
             while fgetc(pipe) != EOF {}
             fclose(pipe)
         }
-        guard status == errAuthorizationSuccess else { return false }
-        return FileManager.default.fileExists(atPath: destination.path)
-            && !FileManager.default.fileExists(atPath: source.path)
+        return status == errAuthorizationSuccess
     }
 
     private func ensureAuthorization() -> AuthorizationRef? {

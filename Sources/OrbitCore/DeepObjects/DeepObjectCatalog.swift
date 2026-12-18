@@ -282,6 +282,7 @@ public actor DeepObjectCatalog {
         let pkgs = r.stdout.split(separator: "\n").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         var entries: [IndexEntry] = []
         var owners: [String: [String]] = [:]
+        let pluginHostPaths = rules.pluginHosts.map { PathUtil.url($0.path).path }
         for pkg in pkgs {
             // Receipt identifier must equal or prefix-match an installed bundle ID.
             let matched = bundleIDs.contains(pkg) || bundleIDs.contains { pkg.hasPrefix($0 + ".") || $0.hasPrefix(pkg + ".") }
@@ -294,6 +295,7 @@ public actor DeepObjectCatalog {
             }
             let files = processRunner("/usr/sbin/pkgutil", ["--files", pkg], 6)
             var paths: [String] = []
+            var pkgSeen = Set<String>()
             if files.succeeded {
                 for line in files.stdout.split(separator: "\n") {
                     let rel = String(line)
@@ -303,8 +305,27 @@ public actor DeepObjectCatalog {
                     else if rel.hasPrefix(".") { continue }
                     else { full = (installLocation as NSString).appendingPathComponent(rel) }
                     let std = URL(fileURLWithPath: full).standardizedFileURL.path
-                    paths.append(std)
-                    owners[std, default: []].append(pkg)
+                    // Receipt BOMs contain both the shared plugin host directory itself and every
+                    // file inside the installed plugin bundle. Never target the host directory
+                    // (e.g. /Library/Audio/Plug-Ins/HAL); target the plugin bundle root instead
+                    // so uninstall removes exactly what the package installed.
+                    var candidate = std
+                    if let host = pluginHostPaths.first(where: { std.hasPrefix($0 + "/") }) {
+                        let rest = String(std.dropFirst(host.count + 1))
+                        guard let first = rest.split(separator: "/").first else { continue }
+                        candidate = (host as NSString).appendingPathComponent(String(first))
+                    } else if pluginHostPaths.contains(std) {
+                        continue
+                    }
+                    // Receipt directory entries (other than collapsed plugin bundle roots) are
+                    // skipped so shared parent folders are never stage targets.
+                    let u = URL(fileURLWithPath: candidate)
+                    guard FileUtil.exists(u) else { continue }
+                    let isPluginBundleRoot = pluginHostPaths.contains { candidate.hasPrefix($0 + "/") }
+                    if !isPluginBundleRoot && FileUtil.isDirectory(u) { continue }
+                    guard pkgSeen.insert(candidate).inserted else { continue }
+                    paths.append(candidate)
+                    owners[candidate, default: []].append(pkg)
                 }
             }
             // Receipt metadata itself is never deleted; only listed payload files are candidates.

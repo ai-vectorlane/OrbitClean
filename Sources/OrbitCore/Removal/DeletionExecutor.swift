@@ -144,25 +144,32 @@ public actor DeletionExecutor {
 
     /// Stages one item; when rename(2) reports EPERM/EACCES, asks the UI whether the user wants to
     /// grant Full Disk Access and retry (`.retry`) or skip the protected items (`.skip`).
-    /// Root-owned `.app` bundles cannot be fixed by FDA: ask for administrator authorization once.
+    /// Root-owned items cannot be fixed by FDA: ask for administrator authorization once. `.app`
+    /// bundles move with ownership handed to the user; system-level components keep their root
+    /// ownership so rollback/commit can act on them with the same administrator authorization.
     private func stageWithPermissionPrompt(staging: StagingKeeper, url: URL, txnID: String, historyID: String, store: LocalStore,
-                                           gate: PermissionGateState,
+                                           gate: PermissionGateState, requiresElevation: Bool,
                                            onPermissionDenied: (@Sendable (Int) async -> PermissionDecision)?,
-                                           adminMove: @escaping @Sendable (URL, URL) async -> Bool) async throws -> StagingTicket {
+                                           adminMove: @escaping @Sendable (URL, URL) async -> Bool,
+                                           adminRootMove: @escaping @Sendable (URL, URL) async -> Bool) async throws -> StagingTicket {
         while true {
             do {
                 let ticket = try await staging.stage(url: url, txnID: txnID, historyID: historyID, store: store)
                 gate.failedRetries = 0
                 return ticket
             } catch StagingError.permissionDenied(let message) {
-                // App bundles (`*.app`) in /Applications often belong to root or App Store and are
-                // protected by App Management; renaming them fails with EACCES even with Full Disk
-                // Access. Never loop the FDA prompt for those: elevate with administrator rights.
-                if DeletionExecutor.isAppBundleTarget(url) {
+                let isAppBundle = DeletionExecutor.isAppBundleTarget(url)
+                if isAppBundle || requiresElevation {
                     guard !gate.adminDeclined else { throw StagingError.adminRequired(message) }
                     do {
-                        let ticket = try await staging.stageWithAdminMove(url: url, txnID: txnID, historyID: historyID,
+                        let ticket: StagingTicket
+                        if isAppBundle {
+                            ticket = try await staging.stageWithAdminMove(url: url, txnID: txnID, historyID: historyID,
                                                                           store: store, move: adminMove)
+                        } else {
+                            ticket = try await staging.stageWithRootMove(url: url, txnID: txnID, historyID: historyID,
+                                                                         store: store, move: adminRootMove)
+                        }
                         gate.failedRetries = 0
                         return ticket
                     } catch let e as StagingError {
@@ -183,6 +190,40 @@ public actor DeletionExecutor {
                 throw StagingError.permissionDenied(message)
             }
         }
+    }
+
+    /// Boots out a system-scoped launchd job, elevating with administrator authorization when the
+    /// job lives in the system domain. User-domain jobs under `/Library/LaunchAgents` are tried
+    /// in the current GUI domain first so no password is needed for those.
+    private func bootoutSystemJob(_ t: RemovalTarget, label: String?) async -> RuntimeActionOutcome {
+        let lbl = (label?.isEmpty == false ? label! : t.url.deletingPathExtension().lastPathComponent)
+        let loadedSystem = RuntimeVerifier.isJobLoaded(label: lbl, system: true)
+        let loadedGui = RuntimeVerifier.isJobLoaded(label: lbl, system: false)
+        if !loadedSystem && !loadedGui {
+            return RuntimeActionOutcome(label: t.name, action: .bootoutSystem, targetPath: t.url.path,
+                                        result: .done, detail: "not loaded")
+        }
+        if loadedGui && !loadedSystem {
+            let gui = await binder.unbind(action: .bootoutGui, itemURL: t.url, label: lbl,
+                                          bundleID: t.bundleID, deepKind: t.deepKind)
+            if gui.result == .done, !RuntimeVerifier.isJobLoaded(label: lbl, system: false) {
+                return RuntimeActionOutcome(label: t.name, action: .bootoutSystem, targetPath: t.url.path,
+                                            result: .done, detail: "launchctl bootout gui")
+            }
+        }
+        let ran = await adminMover.run("/bin/launchctl", arguments: ["bootout", "system/\(lbl)"])
+        if ran && RuntimeVerifier.isJobLoaded(label: lbl, system: false) {
+            _ = await adminMover.run("/bin/launchctl", arguments: ["bootout", "gui/\(getuid())/\(lbl)"])
+        }
+        let stillLoaded = RuntimeVerifier.isJobLoaded(label: lbl, system: true)
+            || RuntimeVerifier.isJobLoaded(label: lbl, system: false)
+        if !stillLoaded {
+            return RuntimeActionOutcome(label: t.name, action: .bootoutSystem, targetPath: t.url.path,
+                                        result: .done, detail: ran ? "launchctl bootout system/\(lbl)" : "not loaded")
+        }
+        return RuntimeActionOutcome(label: t.name, action: .bootoutSystem, targetPath: t.url.path,
+                                    result: .failed,
+                                    detail: ran ? "launchd job still loaded" : "administrator authorization failed")
     }
 
     // MARK: - Uninstall
@@ -232,6 +273,12 @@ public actor DeletionExecutor {
                                         planScoped: planScoped, deepCleanEnabled: deepCleanEnabled)
         guardContext.planScoped = planScoped
         let baseline = sentinel.baseline()
+        // Another installed copy sharing this bundle ID? Residues and privacy grants keyed by
+        // that bundle ID belong to both copies (e.g. "WeChat.app" / "WeChat 2.app").
+        let sharesBundleIDWithInstalledCopy: Bool = {
+            guard let bid = app.bundleID, !bid.isEmpty else { return false }
+            return installed.contains { $0.id != app.id && $0.bundleID == bid }
+        }()
 
         onUpdate(ExecutionUpdate(stage: .preflight, message: "preflight"))
         var blocked: [BlockedItem] = report.blocked
@@ -299,17 +346,6 @@ public actor DeletionExecutor {
                 onUpdate(ExecutionUpdate(stage: .unbind, message: "manualOnly", targetName: t.name, targetState: .skipped))
                 continue
             }
-            // Without an approved on-demand privileged helper, system-level items are skipped as a whole:
-            // never unregister, boot out or attempt to stage them, so nothing is left half-cleaned.
-            if t.requiresAuthorization {
-                let o = RuntimeActionOutcome(label: t.name, action: t.runtimeAction, targetPath: t.url.path,
-                                             result: .skippedNoAuth, detail: "Requires approved OrbitHelper; file kept")
-                outcomes.append(o)
-                skipped.append(BlockedItem(name: t.name, path: PathUtil.pretty(t.url), reason: .needsAuthorization, detail: "helperNotApproved"))
-                await store.audit(.skip, path: t.url.path, outcome: "skippedNoAuth")
-                onUpdate(ExecutionUpdate(stage: .unbind, message: "skippedNoAuth", targetName: t.name, targetState: .skipped))
-                continue
-            }
             switch t.runtimeAction {
             case .bootoutGui:
                 let o = await binder.unbind(action: .bootoutGui, itemURL: t.url, label: t.launchLabel, bundleID: t.bundleID, deepKind: t.deepKind)
@@ -326,12 +362,19 @@ public actor DeletionExecutor {
                     continue
                 }
             case .bootoutSystem:
-                let o = await binder.unbind(action: .bootoutSystem, itemURL: t.url, label: t.launchLabel, bundleID: t.bundleID, deepKind: t.deepKind)
+                let o = await bootoutSystemJob(t, label: t.launchLabel)
                 outcomes.append(o)
-                skipped.append(BlockedItem(name: t.name, path: PathUtil.pretty(t.url), reason: .needsAuthorization, detail: "helperNotApproved"))
-                await store.audit(.skip, path: t.url.path, outcome: "skippedNoAuth")
-                onUpdate(ExecutionUpdate(stage: .unbind, message: "skippedNoAuth", targetName: t.name, targetState: .skipped))
-                continue
+                if o.result == .done {
+                    if let lbl = t.launchLabel { verifiedLabels.append((lbl, t.deepKind)) }
+                    await journal(.bootout, target: t.url.path, state: .applied)
+                    await store.recordRuntimeOutcome(o, historyID: historyID, deepKind: t.deepKind?.rawValue ?? "")
+                } else {
+                    if let lbl = t.launchLabel { failedLabels.insert(lbl) }
+                    skipped.append(BlockedItem(name: t.name, path: PathUtil.pretty(t.url), reason: .needsAuthorization, detail: o.detail))
+                    await store.audit(.skip, path: t.url.path, outcome: "bootoutSystemFailed")
+                    onUpdate(ExecutionUpdate(stage: .unbind, message: "skipped", targetName: t.name, targetState: .failed))
+                    continue
+                }
             case .unloadLoginItem:
                 let o = await binder.unbind(action: .unloadLoginItem, itemURL: t.url, label: t.launchLabel, bundleID: t.bundleID, deepKind: t.deepKind)
                 outcomes.append(o)
@@ -340,7 +383,12 @@ public actor DeletionExecutor {
                 let o = await binder.unbind(action: .unregisterPlugin, itemURL: t.url, label: t.launchLabel, bundleID: t.bundleID, deepKind: t.deepKind)
                 outcomes.append(o)
                 pluginRegistrations.append((t.url.path, t.bundleID))
-            case .resetPrivacy, .unregisterApp, .switchSaver, .deactivateSystemExt:
+            case .unregisterApp:
+                // Unregister from LaunchServices while the bundle still exists at its original path;
+                // doing this after staging fails with -10814 because the bundle has already moved.
+                let o = await binder.unbind(action: .unregisterApp, itemURL: t.url, label: nil, bundleID: t.bundleID, deepKind: nil)
+                outcomes.append(o)
+            case .resetPrivacy, .switchSaver, .deactivateSystemExt:
                 break
             case .none:
                 if t.isCurrentSaver {
@@ -407,8 +455,11 @@ public actor DeletionExecutor {
             let identityBefore = FileUtil.fileIdentity(url)
             do {
                 let ticket = try await stageWithPermissionPrompt(staging: staging, url: url, txnID: txnID, historyID: historyID, store: store,
-                                                                 gate: permissionGate, onPermissionDenied: onPermissionDenied,
-                                                                 adminMove: { src, dst in await elevator.move(from: src, to: dst) })
+                                                                 gate: permissionGate,
+                                                                 requiresElevation: t.requiresAuthorization,
+                                                                 onPermissionDenied: onPermissionDenied,
+                                                                 adminMove: { src, dst in await elevator.move(from: src, to: dst) },
+                                                                 adminRootMove: { src, dst in await elevator.movePreservingOwnership(from: src, to: dst) })
                 tickets.append(ticket)
                 stagedPaths.insert(url.standardizedFileURL.path)
                 stagedCount += 1
@@ -475,24 +526,36 @@ public actor DeletionExecutor {
         if trigger == nil {
             onUpdate(ExecutionUpdate(stage: .postActions, message: "postActions"))
             if let bid = app.bundleID, !bid.isEmpty {
-                let tcc = await binder.unbind(action: .resetPrivacy, itemURL: app.bundleURL, label: nil, bundleID: bid, deepKind: nil)
-                outcomes.append(tcc)
-                if tcc.result == .done {
-                    await journal(.resetTCC, target: app.bundleURL.path, state: .applied)
+                if sharesBundleIDWithInstalledCopy {
+                    // tccutil resets privacy by bundle ID; doing that while another copy with the
+                    // same bundle ID remains installed would wipe that copy's privacy grants.
+                    await store.audit(.skip, path: app.bundleURL.path, outcome: "resetPrivacySkipped:sharedBundle")
+                    if !report.notes.contains("privacyResetSkipped:sharedBundle") {
+                        report.notes.append("privacyResetSkipped:sharedBundle")
+                    }
+                } else {
+                    let tcc = await binder.unbind(action: .resetPrivacy, itemURL: app.bundleURL, label: nil, bundleID: bid, deepKind: nil)
+                    outcomes.append(tcc)
+                    if tcc.result == .done {
+                        await journal(.resetTCC, target: app.bundleURL.path, state: .applied)
+                    }
                 }
             }
-            let ls = await binder.unbind(action: .unregisterApp, itemURL: app.bundleURL, label: nil, bundleID: app.bundleID, deepKind: nil)
-            outcomes.append(ls)
 
             // Verification phase.
             onUpdate(ExecutionUpdate(stage: .verify, message: "verify"))
             let freshMatch = matcher.match(app: app, index: index, installed: installed, guardContext: guardContext)
-            // Items deliberately skipped/blocked before staging (permission denied, in use, …) are
-            // allowed residuals per the commit gate: they must not fail verification.
+            // Verification only covers what this transaction set out to remove: targets selected for
+            // removal that were not deliberately skipped/blocked. Shared residues (same bundle ID
+            // still installed elsewhere), unchecked items and protected entries were never part of
+            // the transaction, so their continued existence must not fail verification.
+            let plannedPaths = Set(targets.map { $0.url.standardizedFileURL.path })
             let excusedPaths = Set((blocked + skipped).map { $0.path })
             var fileResidues: [ResidueItem] = []
             for item in freshMatch {
                 if item.isRegistrationOnly { continue }
+                if !plannedPaths.contains(item.url.standardizedFileURL.path) { continue }
+                if item.isShared || item.isDenied { continue }
                 if excusedPaths.contains(PathUtil.pretty(item.url)) { continue }
                 if FileUtil.exists(item.url) {
                     if item.category == .application || item.isMandatory {
@@ -537,8 +600,14 @@ public actor DeletionExecutor {
         // Circuit break → rollback everything staged.
         if let trigger {
             onUpdate(ExecutionUpdate(stage: .rollback, message: trigger.detail))
-            let rb = await staging.rollback(txnID: txnID, store: store)
+            let rb = await staging.rollback(txnID: txnID, store: store,
+                                            restoreRoot: { src, dst in await elevator.movePreservingOwnership(from: src, to: dst) })
             await journal(.rollback, target: app.bundleURL.path, state: .undone)
+            // If LaunchServices was unregistered before staging, restore the registration for
+            // the bundle that just returned to its original path.
+            if outcomes.contains(where: { $0.action == .unregisterApp && $0.result == .done }) {
+                RuntimeBinder.registerApp(at: app.bundleURL)
+            }
             report.rollback = rb
             report.status = .rolledBack
             report.circuitTrigger = trigger
@@ -562,8 +631,9 @@ public actor DeletionExecutor {
         // Commit phase: write commitStarted, then permanently delete staging content.
         onUpdate(ExecutionUpdate(stage: .commit, message: "commit"))
         await journal(.commitStarted, target: app.bundleURL.path, state: .applied)
-        let commitResult = await staging.commit(txnID: txnID, store: store)
-        let unboundDone = outcomes.filter { [.bootoutGui, .unloadLoginItem, .unregisterPlugin, .switchSaver].contains($0.action) && $0.result == .done }.count
+        let commitResult = await staging.commit(txnID: txnID, store: store,
+                                                removeRoot: { url in await elevator.remove(url) })
+        let unboundDone = outcomes.filter { [.bootoutGui, .bootoutSystem, .unloadLoginItem, .unregisterPlugin, .unregisterApp, .switchSaver].contains($0.action) && $0.result == .done }.count
         report.freedBytes = commitResult.bytes
         report.deletedFileCount = commitResult.deleted
         report.unboundRegistrationCount = unboundDone
@@ -679,14 +749,6 @@ public actor DeletionExecutor {
                 outcomes.append(o); manualOnly.append(t.name)
                 continue
             }
-            if t.requiresAuthorization {
-                let o = RuntimeActionOutcome(label: t.name, action: t.runtimeAction, targetPath: t.url.path,
-                                             result: .skippedNoAuth, detail: "Requires approved OrbitHelper; file kept")
-                outcomes.append(o)
-                skipped.append(BlockedItem(name: t.name, path: PathUtil.pretty(t.url), reason: .needsAuthorization, detail: "helperNotApproved"))
-                await store.audit(.skip, path: t.url.path, outcome: "skippedNoAuth")
-                continue
-            }
             switch t.runtimeAction {
             case .bootoutGui:
                 let o = await binder.unbind(action: .bootoutGui, itemURL: t.url, label: t.launchLabel, bundleID: t.bundleID, deepKind: t.deepKind)
@@ -699,10 +761,16 @@ public actor DeletionExecutor {
                     continue
                 }
             case .bootoutSystem:
-                let o = await binder.unbind(action: .bootoutSystem, itemURL: t.url, label: t.launchLabel, bundleID: t.bundleID, deepKind: t.deepKind)
+                let o = await bootoutSystemJob(t, label: t.launchLabel)
                 outcomes.append(o)
-                skipped.append(BlockedItem(name: t.name, path: PathUtil.pretty(t.url), reason: .needsAuthorization, detail: "helperNotApproved"))
-                continue
+                if o.result == .done {
+                    await journal(.bootout, target: t.url.path, state: .applied)
+                } else {
+                    if let lbl = t.launchLabel { failedLabels.insert(lbl) }
+                    skipped.append(BlockedItem(name: t.name, path: PathUtil.pretty(t.url), reason: .needsAuthorization, detail: o.detail))
+                    await store.audit(.skip, path: t.url.path, outcome: "bootoutSystemFailed")
+                    continue
+                }
             case .unregisterPlugin:
                 let o = await binder.unbind(action: .unregisterPlugin, itemURL: t.url, label: t.launchLabel, bundleID: t.bundleID, deepKind: t.deepKind)
                 outcomes.append(o)
@@ -746,8 +814,11 @@ public actor DeletionExecutor {
             let identityBefore = FileUtil.fileIdentity(url)
             do {
                 let ticket = try await stageWithPermissionPrompt(staging: staging, url: url, txnID: txnID, historyID: historyID, store: store,
-                                                                 gate: permissionGate, onPermissionDenied: onPermissionDenied,
-                                                                 adminMove: { src, dst in await elevator.move(from: src, to: dst) })
+                                                                 gate: permissionGate,
+                                                                 requiresElevation: t.requiresAuthorization,
+                                                                 onPermissionDenied: onPermissionDenied,
+                                                                 adminMove: { src, dst in await elevator.move(from: src, to: dst) },
+                                                                 adminRootMove: { src, dst in await elevator.movePreservingOwnership(from: src, to: dst) })
                 tickets.append(ticket)
                 stagedPaths.insert(url.standardizedFileURL.path)
                 staged += 1
@@ -822,7 +893,8 @@ public actor DeletionExecutor {
 
         if let trigger {
             onUpdate(ExecutionUpdate(stage: .rollback, message: trigger.detail))
-            let rb = await staging.rollback(txnID: txnID, store: store)
+            let rb = await staging.rollback(txnID: txnID, store: store,
+                                            restoreRoot: { src, dst in await elevator.movePreservingOwnership(from: src, to: dst) })
             await journal(.rollback, target: request.title, state: .undone)
             report.rollback = rb
             report.status = .rolledBack
@@ -842,10 +914,11 @@ public actor DeletionExecutor {
 
         onUpdate(ExecutionUpdate(stage: .commit, message: "commit"))
         await journal(.commitStarted, target: request.title, state: .applied)
-        let commitResult = await staging.commit(txnID: txnID, store: store)
+        let commitResult = await staging.commit(txnID: txnID, store: store,
+                                                removeRoot: { url in await elevator.remove(url) })
         report.freedBytes = commitResult.bytes
         report.deletedFileCount = commitResult.deleted
-        report.unboundRegistrationCount = outcomes.filter { [.bootoutGui, .unloadLoginItem, .unregisterPlugin].contains($0.action) && $0.result == .done }.count
+        report.unboundRegistrationCount = outcomes.filter { [.bootoutGui, .bootoutSystem, .unloadLoginItem, .unregisterPlugin, .unregisterApp].contains($0.action) && $0.result == .done }.count
         report.outcomes = outcomes
         report.blocked = blocked + skipped
         report.finishedAt = Date()
@@ -880,7 +953,17 @@ public actor DeletionExecutor {
 
     public func rollbackInterrupted(txnID: String) async -> RollbackReport {
         let staging = StagingKeeper(config: config, policy: SafetyPolicy(rules: rules))
-        let rb = await staging.rollback(txnID: txnID, store: store)
+        let mover = adminMover
+        let tickets = (try? await store.tickets(txnID: txnID)) ?? []
+        let historyIDs = Set(tickets.map { $0.historyID })
+        let rb = await staging.rollback(txnID: txnID, store: store,
+                                        restoreRoot: { src, dst in await mover.movePreservingOwnership(from: src, to: dst) })
+        // The interrupted transaction must not stay "inProgress" in history after recovery.
+        for hid in historyIDs {
+            try? await store.updateHistory(id: hid, status: .rolledBack,
+                                           rollbackReason: rb.failedCount == 0 ? "manualRecovery" : "manualRecoveryIncomplete: \(rb.failedCount)",
+                                           rollbackRestored: rb.restoredCount)
+        }
         await store.audit(.rollback, path: txnID, outcome: "manualRecovery restored \(rb.restoredCount)")
         return rb
     }
@@ -891,8 +974,17 @@ public actor DeletionExecutor {
         for txn in pending {
             let entries = (try? await store.journal(txnID: txn)) ?? []
             if entries.contains(where: { $0.action == .commitStarted || $0.action == .commit }) {
+                let tickets = (try? await store.tickets(txnID: txn)) ?? []
+                let historyIDs = Set(tickets.map { $0.historyID })
                 let staging = StagingKeeper(config: config, policy: SafetyPolicy(rules: rules))
-                _ = await staging.commit(txnID: txn, store: store)
+                let mover = adminMover
+                let res = await staging.commit(txnID: txn, store: store, removeRoot: { url in await mover.remove(url) })
+                if res.deleted > 0 {
+                    for hid in historyIDs {
+                        try? await store.finalizeCleanupRetry(historyID: hid, addedBytes: res.bytes,
+                                                              completed: res.failed.isEmpty)
+                    }
+                }
             }
         }
     }

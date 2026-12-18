@@ -246,6 +246,22 @@ public actor LocalStore {
         try run("UPDATE staging_entry SET state = ? WHERE txn_id = ?", [state, txnID])
     }
 
+    /// Per-ticket state update: only the tickets whose staged copy was really restored/removed
+    /// get the terminal state, so an item that still waits for administrator confirmation can be
+    /// retried on the next launch instead of being silently marked done.
+    public func updateTicketState(ticketID: String, state: String) throws {
+        try run("UPDATE staging_entry SET state = ? WHERE id = ?", [state, ticketID])
+    }
+
+    /// Adds bytes freed by a delayed cleanup retry and finalizes the history row when complete.
+    public func finalizeCleanupRetry(historyID: String, addedBytes: Int64, completed: Bool) throws {
+        try run("""
+        UPDATE uninstall_history SET freed_bytes = freed_bytes + ?,
+          status = CASE WHEN ? = 1 AND status = 'partial' THEN 'committed' ELSE status END
+        WHERE id = ?
+        """, [addedBytes, completed ? 1 : 0, historyID])
+    }
+
     public func tickets(txnID: String) throws -> [StagingTicket] {
         guard let db else { return [] }
         var stmt: OpaquePointer?
@@ -265,7 +281,7 @@ public actor LocalStore {
     public func stagedTransactions() throws -> [String] {
         guard let db else { return [] }
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "SELECT DISTINCT txn_id FROM staging_entry WHERE state = 'staged'", -1, &stmt, nil) == SQLITE_OK else { return [] }
+        guard sqlite3_prepare_v2(db, "SELECT DISTINCT txn_id FROM staging_entry WHERE state IN ('staged', 'stagedRoot')", -1, &stmt, nil) == SQLITE_OK else { return [] }
         defer { sqlite3_finalize(stmt) }
         var ids: [String] = []
         while sqlite3_step(stmt) == SQLITE_ROW { ids.append(text(stmt, 0)) }
@@ -313,7 +329,7 @@ public actor LocalStore {
     public func pendingRollbackTransactions() throws -> [(txnID: String, tickets: [StagingTicket])] {
         guard let db else { return [] }
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "SELECT DISTINCT txn_id FROM staging_entry WHERE state = 'staged'", -1, &stmt, nil) == SQLITE_OK else { return [] }
+        guard sqlite3_prepare_v2(db, "SELECT DISTINCT txn_id FROM staging_entry WHERE state IN ('staged', 'stagedRoot')", -1, &stmt, nil) == SQLITE_OK else { return [] }
         defer { sqlite3_finalize(stmt) }
         var ids: [String] = []
         while sqlite3_step(stmt) == SQLITE_ROW { ids.append(text(stmt, 0)) }
@@ -322,7 +338,7 @@ public actor LocalStore {
             let entries = try journal(txnID: id)
             let commitStarted = entries.contains { $0.action == .commitStarted || $0.action == .commit }
             if commitStarted { continue }
-            out.append((id, try tickets(txnID: id).filter { $0.state == "staged" }))
+            out.append((id, try tickets(txnID: id).filter { $0.state == "staged" || $0.state == "stagedRoot" }))
         }
         return out
     }

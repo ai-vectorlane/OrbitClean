@@ -185,6 +185,7 @@ public final class AppModel {
     /// Non-nil while waiting for the user's decision after a permission-denied staging item.
     public var pendingFDAPrompt: Int?
     @ObservationIgnored private var fdaContinuation: CheckedContinuation<PermissionDecision, Never>?
+    @ObservationIgnored private var fdaPollTask: Task<Void, Never>?
     public var residualRecheckApp: String?
     public var residualRecheckItems: [OrphanItem] = []
     public var trialBannerDismissed = false
@@ -827,13 +828,34 @@ public final class AppModel {
         let decision = await withCheckedContinuation { (cont: CheckedContinuation<PermissionDecision, Never>) in
             self.fdaContinuation = cont
             self.pendingFDAPrompt = retryCount
+            self.startFDAPoll()
         }
+        fdaPollTask?.cancel()
+        fdaPollTask = nil
         pendingFDAPrompt = nil
         return decision
     }
 
+    /// While the permission prompt is visible, watch for the manual authorization to become
+    /// effective; once it does, resume automatically so the cleanup continues without another click.
+    private func startFDAPoll() {
+        fdaPollTask?.cancel()
+        fdaPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                guard let self, !Task.isCancelled, self.pendingFDAPrompt != nil else { return }
+                if self.hasFullDiskAccess {
+                    self.respondPermissionPrompt(.retry)
+                    return
+                }
+            }
+        }
+    }
+
     public func respondPermissionPrompt(_ decision: PermissionDecision) {
         pendingFDAPrompt = nil
+        fdaPollTask?.cancel()
+        fdaPollTask = nil
         let cont = fdaContinuation
         fdaContinuation = nil
         cont?.resume(returning: decision)

@@ -890,9 +890,72 @@ private func testAdminElevationDeclinedSkipsBundleOnly() async throws {
     try expect(report.circuitTrigger == nil, "cancelled elevation never trips the circuit breaker")
 }
 
-// MARK: - Duplicate bundle ID shared residue
+/// Simulates administrator-authorized operations on root-owned system components: the parent
+/// directory stays locked for the user, elevation makes the move/removal succeed.
+private final class RootSystemAdminMover: AdminMoving, @unchecked Sendable {
+    let lockedParent: URL
+    private let lock = NSLock()
+    private var preserveCount = 0
+    private var removeCount = 0
+    var preservingMoves: Int { lock.lock(); defer { lock.unlock() }; return preserveCount }
+    var removals: Int { lock.lock(); defer { lock.unlock() }; return removeCount }
+    init(lockedParent: URL) { self.lockedParent = lockedParent }
+    func move(from source: URL, to destination: URL) async -> Bool { false }
+    func movePreservingOwnership(from source: URL, to destination: URL) async -> Bool {
+        lock.lock(); preserveCount += 1; lock.unlock()
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: lockedParent.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: lockedParent.path) }
+        return rename(source.path, destination.path) == 0
+    }
+    func remove(_ url: URL) async -> Bool {
+        lock.lock(); removeCount += 1; lock.unlock()
+        try? FileManager.default.removeItem(at: url)
+        return !FileManager.default.fileExists(atPath: url.path)
+    }
+    func run(_ executable: String, arguments: [String]) async -> Bool { true }
+}
 
-private func testDuplicateBundleIDResidueIsShared() async throws {
+private func testAdminElevationStagesAndRemovesSystemLevelResidue() async throws {
+    let fx = try Fixture("system-admin")
+    let fm = FileManager.default
+    let support = fx.root.appendingPathComponent("support", isDirectory: true)
+    try fm.createDirectory(at: support, withIntermediateDirectories: true)
+    let config = StagingConfig(supportDirectory: support, homeDirectory: fx.root)
+    let store = try LocalStore(directory: support)
+    let license = LicenseManager(directory: support, useKeychain: false, now: { Date() }, deviceIDProvider: { "SELF-TEST-SYS-ADMIN" })
+    let lockedParent = fx.root.appendingPathComponent("Library/LaunchDaemons", isDirectory: true)
+    try fm.createDirectory(at: lockedParent, withIntermediateDirectories: true)
+    let plist = lockedParent.appendingPathComponent("com.acme.demo.plist")
+    try Data("plist".utf8).write(to: plist)
+    let plugin = lockedParent.appendingPathComponent("FakeHelper", isDirectory: true)
+    try fm.createDirectory(at: plugin, withIntermediateDirectories: true)
+    try Data("bin".utf8).write(to: plugin.appendingPathComponent("FakeHelper"))
+    try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: lockedParent.path)
+    defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: lockedParent.path) }
+
+    let mover = RootSystemAdminMover(lockedParent: lockedParent)
+    let engine = try OrbitEngine(config: config, store: store, license: license, adminMover: mover)
+    let policy = SafetyPolicy(rules: fx.rules, extraRoots: [fx.root.path])
+    let targets = [
+        RemovalTarget(name: "com.acme.demo.plist", url: plist, size: FileUtil.allocatedSize(plist),
+                      category: .launchDaemons, requiresAuthorization: true),
+        RemovalTarget(name: "FakeHelper", url: plugin, size: FileUtil.allocatedSize(plugin),
+                      category: .privilegedHelpers, requiresAuthorization: true)
+    ]
+    let report = try await engine.executeBatch(BatchRemovalRequest(kind: .orphan, title: "System residue test", targets: targets),
+                                               installed: [], policy: policy, onUpdate: { _ in })
+    try expectEqual(report.status, .committed, "system-level residue is removed via administrator authorization")
+    try expect(report.circuitTrigger == nil, "no circuit breaker for elevated system cleanup")
+    try expect(report.blocked.isEmpty, "no needsAuthorization block once elevation succeeds")
+    try expectEqual(mover.preservingMoves, 2, "root-owned items staged with ownership preserved")
+    try expectEqual(mover.removals, 2, "staged root-owned items permanently deleted via admin")
+    try expect(!fm.fileExists(atPath: plist.path), "launch daemon plist removed")
+    try expect(!fm.fileExists(atPath: plugin.path), "privileged helper bundle removed")
+}
+
+// MARK: - Duplicate bundle ID residues stay deletable for a clean uninstall
+
+private func testDuplicateBundleIDResidueStaysSelectable() async throws {
     let fx = try Fixture("dup-bid")
     let fm = FileManager.default
     let appAURL = fx.root.appendingPathComponent("Applications/WeChat.app", isDirectory: true)
@@ -912,27 +975,205 @@ private func testDuplicateBundleIDResidueIsShared() async throws {
     index.entries.append(makeEntry(url: prefs, name: "\(bid).plist", category: .preferences))
     let matcher = ResidueMatcher(rules: fx.rules)
 
-    // While both copies are installed, shared container/prefs must be locked as shared.
+    // Another copy sharing the bundle ID must not lock the residues: uninstalling must clean them.
     let both = matcher.match(app: appA, index: index, installed: [appA, appB], guardContext: context(fx, installed: [appA, appB]))
     let appItem = try require(both.first(where: { $0.isMandatory }), "mandatory app item present")
     try expect(!appItem.isShared, "the app bundle itself is not shared")
     try expect(appItem.isSelected, "the app bundle stays selectable")
-    let sharedContainer = try require(both.first(where: { $0.url.path == container.path }), "container matched")
-    try expect(sharedContainer.isShared, "container shared while a duplicate bundle ID copy is installed")
-    try expect(!sharedContainer.isSelected, "shared container never preselected")
-    if case .denied(let reason) = sharedContainer.guardVerdict {
-        try expectEqual(reason, .sharedOwnership, "shared bundle-ID residue is denied as sharedOwnership")
-    } else {
-        throw TestFailure(message: "shared container must be denied", file: #file, line: #line)
+    let containerItem = try require(both.first(where: { $0.url.path == container.path }), "container matched")
+    try expect(!containerItem.isShared, "same-bundle-ID container stays deletable")
+    try expect(containerItem.isSelected, "same-bundle-ID container preselected for clean removal")
+    if case .denied = containerItem.guardVerdict {
+        throw TestFailure(message: "duplicate bundle-ID residue must not be guard-denied", file: #file, line: #line)
     }
-    let sharedPrefs = try require(both.first(where: { $0.url.path == prefs.path }), "prefs matched")
-    try expect(sharedPrefs.isShared && !sharedPrefs.isSelected, "prefs also shared")
+    let prefsItem = try require(both.first(where: { $0.url.path == prefs.path }), "prefs matched")
+    try expect(!prefsItem.isShared && prefsItem.isSelected, "prefs also stay deletable")
 
-    // After the duplicate copy is gone, residue becomes exclusive and selectable again.
     let single = matcher.match(app: appA, index: index, installed: [appA], guardContext: context(fx, installed: [appA]))
     let soloContainer = try require(single.first(where: { $0.url.path == container.path }), "container matched for single copy")
     try expect(!soloContainer.isShared, "single copy owns its residue")
     try expect(soloContainer.isSelected, "single copy residue preselected")
+}
+
+// MARK: - Uninstall verification scope
+
+private func makeSharedBundleIndex(container: URL, prefs: URL, bundleID: String) -> ResidueIndex {
+    var index = ResidueIndex()
+    index.entries.append(makeEntry(url: container, name: bundleID, category: .containers, bundleID: bundleID))
+    index.entries.append(makeEntry(url: prefs, name: "\(bundleID).plist", category: .preferences))
+    return index
+}
+
+private func testDuplicateBundleIDUninstallCleansResiduesEndToEnd() async throws {
+    let fx = try Fixture("shared-verify")
+    let fm = FileManager.default
+    let support = fx.root.appendingPathComponent("support", isDirectory: true)
+    try fm.createDirectory(at: support, withIntermediateDirectories: true)
+    let config = StagingConfig(supportDirectory: support, homeDirectory: fx.root)
+    let store = try LocalStore(directory: support)
+    let license = LicenseManager(directory: support, useKeychain: false, now: { Date() }, deviceIDProvider: { "SELF-TEST-SHARED-VERIFY" })
+    let bid = "com.acme.dupdemo"
+    let appAURL = fx.root.appendingPathComponent("Applications/Acme Demo.app", isDirectory: true)
+    let appBURL = fx.root.appendingPathComponent("Applications/Acme Demo 2.app", isDirectory: true)
+    try fm.createDirectory(at: appAURL.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+    try fm.createDirectory(at: appBURL.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+    let appA = AppRecord(id: AppInventory.recordID(bundleID: bid, url: appAURL), displayName: "Acme Demo", bundleID: bid,
+                         bundleURL: appAURL, version: "1", bundleSize: 1000)
+    let appB = AppRecord(id: AppInventory.recordID(bundleID: bid, url: appBURL), displayName: "Acme Demo 2", bundleID: bid,
+                         bundleURL: appBURL, version: "1", bundleSize: 1000)
+    let container = fx.root.appendingPathComponent("Library/Containers/\(bid)", isDirectory: true)
+    try fm.createDirectory(at: container, withIntermediateDirectories: true)
+    let prefs = fx.path("Library/Preferences/\(bid).plist")
+    let index = makeSharedBundleIndex(container: container, prefs: prefs, bundleID: bid)
+    let installed = [appA, appB]
+    let policy = SafetyPolicy(rules: fx.rules, extraRoots: [fx.root.path])
+    let engine = try OrbitEngine(config: config, store: store, license: license)
+    let (plan, _) = await engine.plan(for: appB, installed: installed, index: index, policy: policy, deepCleanEnabled: true)
+    let selected = plan.selectedItems
+    try expect(selected.contains { $0.url.standardizedFileURL.path == appBURL.standardizedFileURL.path }, "app bundle selected")
+    try expect(selected.contains { $0.url.standardizedFileURL.path == container.standardizedFileURL.path }, "same-bundle-ID container selected")
+    try expect(selected.contains { $0.url.standardizedFileURL.path == prefs.standardizedFileURL.path }, "same-bundle-ID prefs selected")
+
+    let report = try await engine.executeUninstall(app: appB, selected: selected, planScoped: [], index: index,
+                                                   installed: installed, policy: policy, deepCleanEnabled: true,
+                                                   quitApp: { _ in true }, onUpdate: { _ in })
+    try expectEqual(report.status, .committed, "uninstall of the duplicate copy commits cleanly")
+    try expect(report.circuitTrigger == nil, "no verification false positive")
+    try expect(report.verification.fileResidues.isEmpty, "no file residues remain")
+    try expect(!fm.fileExists(atPath: appBURL.path), "app bundle removed")
+    try expect(!fm.fileExists(atPath: container.path), "same-bundle-ID container removed")
+    try expect(!fm.fileExists(atPath: prefs.path), "same-bundle-ID prefs removed")
+    try expect(fm.fileExists(atPath: appAURL.path), "the other app copy itself stays")
+    try expect(!report.outcomes.contains { $0.action == .resetPrivacy }, "privacy reset skipped for shared bundle ID")
+    try expect(report.notes.contains("privacyResetSkipped:sharedBundle"), "note explains the skipped privacy reset")
+}
+
+private func testUninstallVerifyIgnoresUserUncheckedResidue() async throws {
+    let fx = try Fixture("unchecked-verify")
+    let fm = FileManager.default
+    let support = fx.root.appendingPathComponent("support", isDirectory: true)
+    try fm.createDirectory(at: support, withIntermediateDirectories: true)
+    let config = StagingConfig(supportDirectory: support, homeDirectory: fx.root)
+    let store = try LocalStore(directory: support)
+    let license = LicenseManager(directory: support, useKeychain: false, now: { Date() }, deviceIDProvider: { "SELF-TEST-UNCHECKED" })
+    let bid = "com.acme.dupdemo"
+    let appURL = fx.root.appendingPathComponent("Applications/Acme Demo 2.app", isDirectory: true)
+    try fm.createDirectory(at: appURL.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+    let app = AppRecord(id: AppInventory.recordID(bundleID: bid, url: appURL), displayName: "Acme Demo 2", bundleID: bid,
+                        bundleURL: appURL, version: "1", bundleSize: 1000)
+    let container = fx.root.appendingPathComponent("Library/Containers/\(bid)", isDirectory: true)
+    try fm.createDirectory(at: container, withIntermediateDirectories: true)
+    let prefs = fx.path("Library/Preferences/\(bid).plist")
+    let index = makeSharedBundleIndex(container: container, prefs: prefs, bundleID: bid)
+    let installed = [app]
+    let policy = SafetyPolicy(rules: fx.rules, extraRoots: [fx.root.path])
+    let engine = try OrbitEngine(config: config, store: store, license: license)
+    let (plan, _) = await engine.plan(for: app, installed: installed, index: index, policy: policy, deepCleanEnabled: true)
+    let appItem = try require(plan.items.first(where: { $0.isMandatory }), "mandatory app bundle present")
+    try expect(plan.selectedItems.contains { $0.url.standardizedFileURL.path == container.standardizedFileURL.path },
+               "owned residue preselected before manual uncheck")
+
+    // User manually unchecks the residue and removes only the application bundle.
+    let report = try await engine.executeUninstall(app: app, selected: [appItem], planScoped: [], index: index,
+                                                   installed: installed, policy: policy, deepCleanEnabled: true,
+                                                   quitApp: { _ in true }, onUpdate: { _ in })
+    try expectEqual(report.status, .committed, "commits when unchecked residues remain")
+    try expect(report.circuitTrigger == nil, "unchecked residue must not trip verification")
+    try expect(report.verification.fileResidues.isEmpty, "unchecked entries are not file residues")
+    try expect(!fm.fileExists(atPath: appURL.path), "app bundle is removed")
+    try expect(fm.fileExists(atPath: container.path), "unchecked container remains")
+    try expect(fm.fileExists(atPath: prefs.path), "unchecked preferences remain")
+}
+
+// MARK: - Root-owned staged items (admin confirmation completes the delete)
+
+private func testCommitFallsBackToAdminForRootOwnedStagedItem() async throws {
+    let fx = try Fixture("root-commit")
+    let (keeper, store, _) = try makeKeeper(fx)
+    let fm = FileManager.default
+    let bundle = fx.root.appendingPathComponent("Applications/RootTool.app", isDirectory: true)
+    try fm.createDirectory(at: bundle.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+    try Data("payload".utf8).write(to: bundle.appendingPathComponent("Contents/MacOS/RootTool"))
+    let ticket = try await keeper.stage(url: bundle, txnID: "txn-root-commit", historyID: "h-root", store: store)
+    let txnDir = URL(fileURLWithPath: ticket.stagingPath).deletingLastPathComponent()
+    // Make the transaction directory read-only so the user-level removeItem fails as it does for
+    // a root-owned app bundle in staging; the privileged remover then completes the deletion.
+    try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: txnDir.path)
+    defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: txnDir.path) }
+
+    var adminCalls = 0
+    let result = await keeper.commit(txnID: "txn-root-commit", store: store, removeRoot: { url in
+        adminCalls += 1
+        let parent = url.deletingLastPathComponent()
+        _ = try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path)
+        try? FileManager.default.removeItem(at: url)
+        return !FileManager.default.fileExists(atPath: url.path)
+    })
+    try expectEqual(result.deleted, 1, "commit counts the item once administrator confirmation removes it")
+    try expect(result.failed.isEmpty, "no failed items remain after privileged removal")
+    try expectEqual(adminCalls, 1, "administrator remover invoked as fallback")
+    try expect(!fm.fileExists(atPath: ticket.stagingPath), "staged root-owned item is actually deleted")
+    let tickets = try await store.tickets(txnID: "txn-root-commit")
+    try expect(tickets.allSatisfy { $0.state == "committed" }, "ticket marked committed once removed")
+    let pending = try await store.stagedTransactions()
+    try expect(!pending.contains("txn-root-commit"), "no staged leftovers remain")
+}
+
+private func testFailedCommitKeepsTicketForLaterAdminRetry() async throws {
+    let fx = try Fixture("commit-retry")
+    let (keeper, store, _) = try makeKeeper(fx)
+    let fm = FileManager.default
+    let file = fx.path("Library/Application Support/RootTool/data.bin")
+    let ticket = try await keeper.stage(url: file, txnID: "txn-retry", historyID: "h-retry", store: store)
+    let txnDir = URL(fileURLWithPath: ticket.stagingPath).deletingLastPathComponent()
+    try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: txnDir.path)
+    defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: txnDir.path) }
+
+    // Without administrator authorization the removal fails: the ticket must stay "staged"
+    // (not silently marked committed) so a later launch can retry once the user confirms.
+    let first = await keeper.commit(txnID: "txn-retry", store: store, removeRoot: nil)
+    try expectEqual(first.deleted, 0, "nothing deleted without privilege")
+    try expectEqual(first.failed.count, 1, "failure reported")
+    try expect(fm.fileExists(atPath: ticket.stagingPath), "staged item kept for retry")
+    let afterFirst = try await store.tickets(txnID: "txn-retry")
+    try expect(afterFirst.allSatisfy { $0.state == "staged" }, "failed ticket stays staged")
+    let pending = try await store.stagedTransactions()
+    try expect(pending.contains("txn-retry"), "committed-but-leftover ticket still discovered for cleanup")
+
+    // Once the user confirms (administrator removal available), the retry finishes the delete.
+    try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: txnDir.path)
+    let second = await keeper.commit(txnID: "txn-retry", store: store, removeRoot: { url in
+        try? FileManager.default.removeItem(at: url)
+        return !FileManager.default.fileExists(atPath: url.path)
+    })
+    try expectEqual(second.deleted, 1, "retry deletes the leftover staged item")
+    try expect(second.failed.isEmpty, "no failures on retry")
+    try expect(!fm.fileExists(atPath: ticket.stagingPath), "staged file gone after retry")
+    let afterSecond = try await store.tickets(txnID: "txn-retry")
+    try expect(afterSecond.allSatisfy { $0.state == "committed" }, "ticket committed after retry")
+}
+
+private func testInterruptedRecoveryRestoresAndClosesHistory() async throws {
+    let fx = try Fixture("interrupted")
+    let (keeper, store, support) = try makeKeeper(fx)
+    let fm = FileManager.default
+    let file = fx.path("Library/Application Support/Demo/data.bin")
+    let history = HistoryRecord(id: "h-int", kind: .uninstall, targetName: "Demo", bundleID: "com.acme.demo",
+                                freedBytes: 0, itemCount: 1, status: .inProgress)
+    try await store.insertHistory(history)
+    let ticket = try await keeper.stage(url: file, txnID: "txn-int", historyID: "h-int", store: store)
+    let config = StagingConfig(supportDirectory: support, homeDirectory: fx.root)
+    let executor = DeletionExecutor(config: config, rules: fx.rules, store: store)
+    let pending = await executor.pendingInterrupted()
+    try expect(pending.contains { $0.txnID == "txn-int" }, "staged txn reported as interrupted")
+    let rb = await executor.rollbackInterrupted(txnID: "txn-int")
+    try expectEqual(rb.restoredCount, 1, "manual recovery restored the item")
+    try expect(fm.fileExists(atPath: file.path), "original restored to its path")
+    try expect(!fm.fileExists(atPath: ticket.stagingPath), "staged copy moved back")
+    let rows = try await store.fetchHistory(limit: 20)
+    try expectEqual(rows.first { $0.id == "h-int" }?.status, .rolledBack, "history no longer stuck inProgress")
+    let after = await executor.pendingInterrupted()
+    try expect(!after.contains { $0.txnID == "txn-int" }, "no pending interruption after recovery")
 }
 
 // MARK: - Runner
@@ -960,7 +1201,13 @@ await runCase("App bundle permission denial skips as adminRequired without FDA p
 await runCase("Apps sharing a bundle ID keep unique list identities") { try await testDuplicateBundleIDAppsHaveUniqueIDs() }
 await runCase("Administrator elevation stages and removes a root-style app bundle") { try await testAdminElevationStagesAndDeletesProtectedAppBundle() }
 await runCase("Declined administrator authorization skips the app bundle only") { try await testAdminElevationDeclinedSkipsBundleOnly() }
-await runCase("Duplicate bundle-ID residue stays shared and unselectable") { try await testDuplicateBundleIDResidueIsShared() }
+await runCase("Administrator elevation removes root-owned system-level residues") { try await testAdminElevationStagesAndRemovesSystemLevelResidue() }
+await runCase("Duplicate bundle-ID residue stays selectable for clean uninstall") { try await testDuplicateBundleIDResidueStaysSelectable() }
+await runCase("Duplicate bundle-ID uninstall cleans shared residues end to end") { try await testDuplicateBundleIDUninstallCleansResiduesEndToEnd() }
+await runCase("Uninstall verify ignores residue the user left unchecked") { try await testUninstallVerifyIgnoresUserUncheckedResidue() }
+await runCase("Commit falls back to administrator removal for root-owned staged items") { try await testCommitFallsBackToAdminForRootOwnedStagedItem() }
+await runCase("Failed commit keeps ticket staged for later administrator retry") { try await testFailedCommitKeepsTicketForLaterAdminRetry() }
+await runCase("Interrupted recovery restores items and closes inProgress history") { try await testInterruptedRecoveryRestoresAndClosesHistory() }
 
 // MARK: - History retention / clear guard / system config snapshot
 

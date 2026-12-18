@@ -186,15 +186,46 @@ public actor StagingKeeper {
         return ticket
     }
 
+    /// Stage a root-owned system component (launch daemon plist, audio driver, privileged helper)
+    /// through administrator authorization. Ownership is preserved so rollback restores it as root
+    /// and commit removes the staged copy with administrator rights; the ticket state records this.
+    public func stageWithRootMove(url: URL, txnID: String, historyID: String, store: LocalStore,
+                                  move: @escaping @Sendable (URL, URL) async -> Bool) async throws -> StagingTicket {
+        let std = url.standardizedFileURL
+        guard FileUtil.exists(std) else { throw StagingError.notFound }
+        let targetDev = FileUtil.deviceID(std)
+        let txnDir = try txnDir(txnID, for: std)
+        guard let tDev = targetDev, FileUtil.deviceID(txnDir) == tDev else { throw StagingError.crossVolume }
+        let name = std.lastPathComponent
+        let stagedName = "\(UUID().uuidString.prefix(8))-\(name)"
+        let stagedURL = txnDir.appendingPathComponent(stagedName)
+        let identity = FileUtil.fileIdentity(std) ?? "unknown"
+        let size = FileUtil.allocatedSize(std)
+        let vol = FileUtil.volumeUUID(std)
+
+        let moved = await move(std, stagedURL)
+        guard moved, FileManager.default.fileExists(atPath: stagedURL.path) else {
+            throw StagingError.adminRequired("administrator authorization cancelled")
+        }
+        let ticket = StagingTicket(txnID: txnID, historyID: historyID, originalPath: std.path,
+                                   stagingPath: stagedURL.path, volumeID: vol, size: size,
+                                   fileIdentity: identity, state: "stagedRoot")
+        try? await store.insertTicket(ticket)
+        return ticket
+    }
+
     /// Restore every staged ticket of a transaction back to its original path.
-    public func rollback(txnID: String, store: LocalStore) async -> RollbackReport {
+    /// `restoreRoot` moves root-owned staged tickets back with administrator privileges.
+    public func rollback(txnID: String, store: LocalStore,
+                         restoreRoot: (@Sendable (URL, URL) async -> Bool)? = nil) async -> RollbackReport {
         var report = RollbackReport()
         guard let tickets = try? await store.tickets(txnID: txnID) else { return report }
-        for t in tickets where t.state == "staged" {
+        for t in tickets where t.state == "staged" || t.state == "stagedRoot" {
             let staged = URL(fileURLWithPath: t.stagingPath)
             let original = URL(fileURLWithPath: t.originalPath)
             guard FileManager.default.fileExists(atPath: staged.path) else {
                 report.missing.append(t.originalPath)
+                try? await store.updateTicketState(ticketID: t.id, state: "missing")
                 continue
             }
             var dest = original
@@ -220,46 +251,82 @@ public actor StagingKeeper {
                 report.restoreFailures.append("\(t.originalPath): \(error.localizedDescription)")
                 continue
             }
-            if rename(staged.path, dest.path) == 0 {
+            var restored = false
+            if t.state == "stagedRoot" {
+                if let restoreRoot {
+                    restored = await restoreRoot(staged, dest)
+                }
+            } else {
+                restored = rename(staged.path, dest.path) == 0
+                // A root-owned bundle can sometimes be renamed as a user (group-writable parent)
+                // yet not be restorable without privileges; fall back to the administrator move.
+                if !restored, let restoreRoot {
+                    restored = await restoreRoot(staged, dest)
+                }
+            }
+            if restored {
                 report.restoredCount += 1
+                try? await store.updateTicketState(ticketID: t.id, state: "restored")
                 try? await store.appendJournal(JournalEntry(txnID: txnID, seq: (try? await store.nextJournalSeq(txnID: txnID)) ?? 0,
                                                             historyID: t.historyID, action: .rollback, target: t.originalPath,
                                                             identity: t.fileIdentity, undo: nil, state: .applied, startedAt: Date()))
             } else {
                 report.failedCount += 1
-                report.restoreFailures.append("\(t.originalPath): \(String(cString: strerror(errno)))")
+                report.restoreFailures.append("\(t.originalPath): \(t.state == "stagedRoot" ? "administrator restore failed" : String(cString: strerror(errno)))")
             }
         }
-        try? await store.updateTicketState(txnID: txnID, state: "restored")
         cleanupEmptyStaging(txnID: txnID, tickets: tickets)
         return report
     }
 
     /// Permanently delete staged content after `commitStarted` has been persisted.
-    public func commit(txnID: String, store: LocalStore) async -> (deleted: Int, failed: [String], bytes: Int64) {
+    /// `removeRoot` deletes root-owned staged tickets with administrator privileges.
+    public func commit(txnID: String, store: LocalStore,
+                       removeRoot: (@Sendable (URL) async -> Bool)? = nil) async -> (deleted: Int, failed: [String], bytes: Int64) {
         guard let tickets = try? await store.tickets(txnID: txnID) else { return (0, ["tickets unavailable"], 0) }
         var deleted = 0
         var failed: [String] = []
         var bytes: Int64 = 0
-        for t in tickets where t.state == "staged" {
+        for t in tickets where t.state == "staged" || t.state == "stagedRoot" {
             let staged = URL(fileURLWithPath: t.stagingPath)
             guard FileManager.default.fileExists(atPath: staged.path) else {
                 failed.append(t.originalPath)
+                try? await store.updateTicketState(ticketID: t.id, state: "missing")
                 continue
             }
-            do {
-                // Permanent removal: FileManager.removeItem never uses the Trash.
-                try FileManager.default.removeItem(at: staged)
+            var removed = false
+            if t.state == "stagedRoot" {
+                if let removeRoot {
+                    removed = await removeRoot(staged)
+                }
+            } else {
+                do {
+                    // Permanent removal: FileManager.removeItem never uses the Trash.
+                    try FileManager.default.removeItem(at: staged)
+                    removed = true
+                } catch {
+                    // The item itself can be root-owned even when the user was allowed to rename it
+                    // into staging (e.g. a root-owned app bundle inside a group-writable
+                    // /Applications). Once the user authorized administrator access, complete the
+                    // delete with that privilege instead of leaving it behind in the staging area.
+                    if let removeRoot {
+                        removed = await removeRoot(staged)
+                    }
+                }
+            }
+            if removed {
                 deleted += 1
                 bytes += t.size
+                try? await store.updateTicketState(ticketID: t.id, state: "committed")
                 try? await store.appendJournal(JournalEntry(txnID: txnID, seq: (try? await store.nextJournalSeq(txnID: txnID)) ?? 0,
                                                             historyID: t.historyID, action: .commit, target: t.originalPath,
                                                             identity: t.fileIdentity, undo: nil, state: .committed, startedAt: Date()))
-            } catch {
+            } else {
                 failed.append(t.originalPath)
             }
         }
-        try? await store.updateTicketState(txnID: txnID, state: "committed")
+        // Tickets whose removal failed stay in their staged state so `finishCommittedCleanup`
+        // can retry them (with administrator authorization) on the next launch.
         cleanupEmptyStaging(txnID: txnID, tickets: tickets)
         return (deleted, failed, bytes)
     }

@@ -66,8 +66,56 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-# Ad-hoc sign so the bundle launches cleanly on Apple Silicon
-codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
+# Sign with a persistent local code-signing identity when available. TCC (Full Disk Access)
+# ties ad-hoc signatures to the exact binary CDHash; a certificate-based designated
+# requirement (identifier + certificate leaf) stays valid across re-builds, so the user does
+# not have to remove/re-add OrbitClean after every update.
+SIGN_DIR="$ROOT/.signing"
+SIGN_KC="$SIGN_DIR/orbitclean.keychain-db"
+SIGN_NAME="OrbitClean Local Signing"
+SIGN_PASS="orbitclean-local"
+mkdir -p "$SIGN_DIR"
+if [ ! -f "$SIGN_KC" ] || ! security find-identity -p codesigning "$SIGN_KC" 2>/dev/null | grep -q "$SIGN_NAME"; then
+  echo "Creating local code-signing identity..."
+  TMPD="$(mktemp -d)"
+  cat > "$TMPD/ssl.cnf" <<'SSLCNF'
+[req]
+distinguished_name=dn
+x509_extensions=ext
+prompt=no
+[dn]
+CN=OrbitClean Local Signing
+[ext]
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=codeSigning
+SSLCNF
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout "$TMPD/key.pem" -out "$TMPD/cert.pem" -days 3650 -config "$TMPD/ssl.cnf" >/dev/null 2>&1
+  openssl pkcs12 -export -inkey "$TMPD/key.pem" -in "$TMPD/cert.pem" -out "$TMPD/id.p12" -passout "pass:$SIGN_PASS" -name "$SIGN_NAME" >/dev/null 2>&1
+  if [ ! -f "$SIGN_KC" ]; then security create-keychain -p "$SIGN_PASS" "$SIGN_KC" >/dev/null 2>&1; fi
+  security unlock-keychain -p "$SIGN_PASS" "$SIGN_KC" >/dev/null 2>&1 || true
+  security import "$TMPD/id.p12" -k "$SIGN_KC" -P "$SIGN_PASS" -T /usr/bin/codesign >/dev/null 2>&1 || true
+  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$SIGN_PASS" "$SIGN_KC" >/dev/null 2>&1 || true
+  rm -rf "$TMPD"
+fi
+
+SIGNED=0
+if security find-identity -p codesigning "$SIGN_KC" 2>/dev/null | grep -q "$SIGN_NAME"; then
+  ORIG_CHAINS=()
+  while IFS= read -r line; do
+    ORIG_CHAINS+=("$(printf '%s' "$line" | sed -e 's/^[[:space:]]*"//' -e 's/"$//')")
+  done < <(security list-keychains -d user)
+  security unlock-keychain -p "$SIGN_PASS" "$SIGN_KC" >/dev/null 2>&1 || true
+  security list-keychains -d user -s "$SIGN_KC" "${ORIG_CHAINS[@]}" >/dev/null 2>&1 || true
+  if codesign --force --deep --sign "$SIGN_NAME" "$APP" >/dev/null 2>&1; then SIGNED=1; fi
+  security list-keychains -d user -s "${ORIG_CHAINS[@]}" >/dev/null 2>&1 || true
+fi
+if [ "$SIGNED" = "1" ]; then
+  echo "Signed with local identity: $SIGN_NAME"
+else
+  echo "Local identity signing unavailable — signing ad-hoc"
+  codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
+fi
 
 # TCC (Full Disk Access) grants are tied to the concrete app copy. Install the bundle into
 # /Applications and keep dist/OrbitClean.app as a symlink so every launch path resolves to the

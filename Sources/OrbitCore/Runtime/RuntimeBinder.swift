@@ -61,6 +61,13 @@ public actor RuntimeBinder {
                                         result: r.succeeded ? .done : .failed, detail: r.succeeded ? "lsregister -u" : r.stderr)
         }
     }
+
+    /// Re-register an app bundle with LaunchServices (used when a rollback restores the bundle
+    /// after it had already been unregistered before staging).
+    public static func registerApp(at url: URL) {
+        _ = ProcessRunner.run("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+                              ["-f", url.path], timeout: 6)
+    }
 }
 
 public enum RuntimeVerifier {

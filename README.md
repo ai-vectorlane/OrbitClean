@@ -12,14 +12,14 @@
 ```bash
 cd OrbitClean
 
-# 1. 运行自测（23 组用例：匹配信号、护栏、暂存→回滚→提交、授权门禁、树图布局、端到端批量事务、历史保留与系统配置快照、权限不足跳过不熔断、授权后继续清理、应用包管理员权限不足不误触 FDA 提示、同 bundle ID 多副本列表标识唯一与共享残留保护、管理员授权后暂存并移除 root 应用包等）
+# 1. 运行自测（29 组用例：匹配信号、护栏、暂存→回滚→提交、授权门禁、树图布局、端到端批量事务、历史保留与系统配置快照、权限不足跳过不熔断、授权后继续清理、应用包管理员权限不足不误触 FDA 提示、同 bundle ID 多副本列表标识唯一与共享残留保护、管理员授权后暂存并移除 root 应用包、卸载校验仅覆盖本次勾选目标（未勾选残留不误熔断）、同 bundle ID 副本彻底卸载、管理员授权清理系统级残留、root 所有暂存项提交时管理员兜底删除与失败保留重试、中断恢复后关闭 inProgress 历史等）
 swift run --disable-sandbox OrbitSelfTest
 
 # 2. 调试构建并直接启动
 swift build --disable-sandbox
 .build/debug/OrbitClean
 
-# 3. 打包可运行的 .app（Release、ad-hoc 签名，含 AppIcon.icns 与 PrivacyInfo.xcprivacy）
+# 3. 打包可运行的 .app（Release、本地自签名证书签名，含 AppIcon.icns 与 PrivacyInfo.xcprivacy；无签名环境回退 ad-hoc）
 ./scripts/package_app.sh release
 open /Applications/OrbitClean.app   # dist/OrbitClean.app 是指向它的符号链接
 ```
@@ -90,14 +90,14 @@ OC1.eyJ2IjoxLCJwbGFuIjoicHJvIiwiZGV2aWNlSWQiOiIqIiwiaXNzdWVkQXQiOjE3OTc1MDk0NzMs
 
 ## 已知限制
 
-- **无 Developer ID 签名与公证 / 暂无通用二进制**：当前环境没有 Xcode 与 Apple 开发者证书，`.app` 采用 ad-hoc 签名、仅主机架构（Apple Silicon 为 arm64）；打包脚本已支持尝试通用构建，安装完整 Xcode 后可自动产出 Universal Binary。首次打开若被 Gatekeeper 拦截，可右键「打开」，或 `xattr -dr com.apple.quarantine dist/OrbitClean.app`。
-- **特权 Helper 未内置**：系统级 LaunchDaemon / PrivilegedHelperTools / 系统级插件宿主 / 系统收据文件等需要管理员授权的条目，执行时整体跳过并标记「需授权 · 已跳过」，不做任何解绑或暂存（避免半清理），同时把原始配置写入历史明细供人工重建；系统扩展仅提示需在系统设置中手动停用。XPC helper（`SMAppService` + 一次性令牌 + 路径白名单）尚未实现，正式分发前需完成签名方案。
+- **无 Developer ID 签名与公证 / 暂无通用二进制**：当前环境没有 Xcode 与 Apple 开发者证书，`.app` 首次打包会在 `.signing/` 生成本地自签名代码签名证书（`OrbitClean Local Signing`）并持续使用，仅主机架构（Apple Silicon 为 arm64）；打包脚本已支持尝试通用构建，安装完整 Xcode 后可自动产出 Universal Binary。首次打开若被 Gatekeeper 拦截，可右键「打开」，或 `xattr -dr com.apple.quarantine dist/OrbitClean.app`。
+- **系统级组件通过管理员授权清理（无常驻 Helper）**：`/Library/LaunchDaemons`、`/Library/LaunchAgents`、`/Library/PrivilegedHelperTools`、`/Library/Audio/Plug-Ins/HAL` 等系统级残留不再整体跳过：卸载或清理孤立残留时，会弹出一次 macOS 管理员密码框，授权后停止并卸载系统 launchd 任务、以管理员权限将这些条目移入事务暂存区（保留 root 属主，回滚时管理员移回，提交时管理员删除），实现彻底删除；取消密码框则仅跳过对应项并保留原文件。暂无常驻 XPC helper（`SMAppService` + 一次性令牌 + 路径白名单），系统扩展仍仅提示在系统设置中手动停用；收据中的共享父目录（如 HAL 宿主目录）会被折叠为实际安装的插件包，不会误删共享目录。
 - **深度索引性能**：优化后 release 首次分析约 10.7 s（其中深度索引约 5.4 s、应用清点约 1.35 s、估算 0.65 s、大文件约 2.9 s），尚未达到需求中「深度索引 ≤ 4 s」的目标（本机 `~/Library/Containers` 与 `Application Support` 约 31 万项，已并行化到接近磁盘元数据上限）；百万文件 ≤ 15 s 未验证。
 - **大文件 P1 项**：Quick Look 预览、iCloud 占位文件单独说明与占用中文件的实时检测（占用检测在删除确认与执行前复核阶段生效）、APFS 克隆差异说明未在列表中单独展示；「+ 添加位置」仍会写入默认扫描范围（需求中一次性自定义扫描不写入默认范围的行为未单独提供）。
 - **深度清理默认开关**：可在设置中关闭；关闭后仅处理用户级条目，不展示系统扩展。
-- **完全磁盘访问**：未授权时 Mail / Messages / 浏览器等受保护目录会被跳过并在大文件页给出提示；开启后需重启应用生效。打包脚本会把 `.app` 安装到 `/Applications/OrbitClean.app`，并让 `dist/OrbitClean.app` 成为指向它的符号链接——**请始终从 `/Applications/OrbitClean.app` 启动**：TCC 授权绑定具体的应用副本/签名，从其它副本（如构建目录里的旧拷贝、重命名后的拷贝）启动不会继承授权，会反复弹出权限提示。首次授权可在「隐私与安全性 › 完全磁盘访问权限」列表点「+」添加 `/Applications/OrbitClean.app`（或在应用内授权提示点「在访达中显示应用」后拖入列表）并打开开关；重新打包后若权限失效，在列表中重新关开一次即可。
-- **管理员权限（root 所有的应用包）**：部分应用（如 `/Applications/WPS Office.app` 属主为 `root:wheel`）无法以当前用户直接移入暂存区；应用会弹出系统管理员密码框，授权后以管理员权限将其移入暂存区（并把暂存副本属主改为当前用户以便提交/回滚），取消则按「需要管理员权限」跳过并保留应用包。其用户级残留（Containers、偏好设置等）在获得完全磁盘访问后可正常清理。系统级 LaunchDaemons / 特权 Helper 仍需后续的 OrbitHelper。
-- **同一 bundle ID 的多个副本**：例如 `WeChat.app` 与 `WeChat 2.app` 共用 `com.tencent.xinWeChat`。列表用「bundleID@路径」区分两行；只要还有其他同 bundle ID 副本存在，其共享残留（Containers、偏好设置、缓存等）会被标记为「共享」且不可勾选删除，避免误删另一个副本的数据。
+- **完全磁盘访问**：未授权时 Mail / Messages / 浏览器等受保护目录会被跳过并在大文件页给出提示；开启后需重启应用生效。打包脚本会把 `.app` 安装到 `/Applications/OrbitClean.app`，并让 `dist/OrbitClean.app` 成为指向它的符号链接——**请始终从 `/Applications/OrbitClean.app` 启动**。应用使用本地自签名证书签名，指定要求为 `identifier + 证书叶哈希`（不含 CDHash），因此重新打包后 TCC 授权不会失效（从仅支持 ad-hoc 的旧版本升级到本地证书签名的那一次，需在列表中移除旧条目后重新添加 `/Applications/OrbitClean.app` 一次）。授权提示显示期间应用会轮询权限状态，一旦手动授权生效会自动继续清理，无需再点按钮；若重试仍无权限，提示会说明移除旧条目/重新添加并重开应用。
+- **管理员权限（root 所有的应用包与系统级组件）**：部分应用（如 `/Applications/WPS Office.app` 属主为 `root:wheel`）以及 `/Library` 下的系统级残留无法以当前用户直接移入暂存区；应用会弹出系统管理员密码框（同一事务复用一次授权），授权后以管理员权限移入暂存区并完成删除；提交阶段若某暂存项是 root 所有、当前用户删除失败（例如组可写 `/Applications` 中允许 rename 但内容属 root 的应用包），会再次使用管理员授权兜底删除。取消密码框时该项保持暂存并记录为未完成、下次启动可重试（历史状态为「部分完成」），不会假装已删干净。其用户级残留（Containers、偏好设置等）在获得完全磁盘访问后可正常清理。
+- **同一 bundle ID 的多个副本**：例如 `WeChat.app` 与 `WeChat 2.app` 共用 `com.tencent.xinWeChat`。列表用「bundleID@路径」区分两行；这些残留按该 bundle ID 归属正常勾选并彻底删除，确保卸载删干净（注意：同一 bundle ID 的另一个副本也会用到这些容器/偏好设置，删除后其数据一并清除）；仅当其他同 bundle ID 副本仍存在时跳过按 bundle ID 生效的 `tccutil reset`，避免连带清掉另一个副本的隐私授权。真正跨应用共享的宿主目录（如厂商公共目录、多应用共用的收据文件）仍保持「共享」不可删除。
 - **菜单栏小组件**：设置中的开关仅持久化偏好，当前版本未实现 `MenuBarExtra` 面板。
 - **「检查更新」**：离线演示，返回「已是最新版本」提示，不访问网络。
-- **自测**：CLT 环境不含 XCTest，使用 `swift run --disable-sandbox OrbitSelfTest` 运行（当前 23 组用例全部通过）；完整 Xcode 环境同样可直接运行该自测目标。真机验收项（20 款应用残留 0 回归、10 类深度对象实机、重启回归、FR-SAFE-13 等）未在本环境验证。
+- **自测**：CLT 环境不含 XCTest，使用 `swift run --disable-sandbox OrbitSelfTest` 运行（当前 29 组用例全部通过）；完整 Xcode 环境同样可直接运行该自测目标。真机验收项（20 款应用残留 0 回归、10 类深度对象实机、重启回归、FR-SAFE-13 等）未在本环境验证。
