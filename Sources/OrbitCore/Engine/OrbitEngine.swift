@@ -109,6 +109,7 @@ public actor OrbitEngine {
                 rules: RulePack? = nil,
                 store: LocalStore? = nil,
                 license: LicenseManager? = nil,
+                adminMover: AdminMoving = AdminMover.shared,
                 runningBundleIDs: @escaping @Sendable () -> Set<String> = { [] }) throws {
         let r = try rules ?? RulePackLoader.load()
         self.rules = r
@@ -119,7 +120,7 @@ public actor OrbitEngine {
         self.inventory = AppInventory(rules: r, runningBundleIDs: runningBundleIDs)
         self.binder = RuntimeBinder()
         self.inUse = InUseInspector()
-        self.executor = DeletionExecutor(config: config, rules: r, store: s, binder: self.binder, inUse: self.inUse)
+        self.executor = DeletionExecutor(config: config, rules: r, store: s, binder: self.binder, inUse: self.inUse, adminMover: adminMover)
         self.matcher = ResidueMatcher(rules: r)
         self.orphanScanner = OrphanScanner(rules: r)
         self.largeFileScanner = LargeFileScanner(rules: r)

@@ -146,6 +146,15 @@ public struct ResidueMatcher: Sendable {
         var items: [ResidueItem] = []
         var seen = Set<String>()
 
+        // Multiple installed copies sharing one bundle ID (e.g. "WeChat.app" and "WeChat 2.app")
+        // share containers, preferences and caches keyed by that bundle ID. Removing those while
+        // another copy is still installed would wipe the other copy's data, so mark all matched
+        // residue as shared (protected) for as long as a duplicate copy exists.
+        let hasDuplicateBundleIDCopy: Bool = {
+            guard let bid = app.bundleID, !bid.isEmpty else { return false }
+            return installed.contains { $0.id != app.id && $0.bundleID == bid }
+        }()
+
         // Application bundle itself (mandatory).
         let appURL = app.bundleURL.standardizedFileURL
         var appItem = ResidueItem(url: appURL, category: .application, size: app.bundleSize,
@@ -167,7 +176,7 @@ public struct ResidueMatcher: Sendable {
             let sigs = signals(for: app, entry: entry, index: index, installed: installed)
             guard let best = sigs.map({ rules.weight(for: $0) }).max(), best > 0 else { continue }
 
-            var shared = false
+            var shared = hasDuplicateBundleIDCopy
             if entry.kind == .receiptFile {
                 let owners = index.receiptFileOwners[path] ?? []
                 if owners.count > 1 { shared = true }

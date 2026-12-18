@@ -112,16 +112,18 @@ public actor DeletionExecutor {
     private let binder: RuntimeBinder
     private let sentinel: HealthSentinel
     private let inUse: InUseInspector
+    private let adminMover: AdminMoving
 
     public init(config: StagingConfig = StagingConfig(), rules: RulePack, store: LocalStore,
                 binder: RuntimeBinder? = nil, sentinel: HealthSentinel? = nil,
-                inUse: InUseInspector? = nil) {
+                inUse: InUseInspector? = nil, adminMover: AdminMoving = AdminMover.shared) {
         self.config = config
         self.rules = rules
         self.store = store
         self.binder = binder ?? RuntimeBinder()
         self.sentinel = sentinel ?? HealthSentinel()
         self.inUse = inUse ?? InUseInspector()
+        self.adminMover = adminMover
     }
 
     /// True when the URL is an application bundle itself or a file inside one.
@@ -136,13 +138,17 @@ public actor DeletionExecutor {
         var skipAll = false
         /// Number of consecutive "已授权，继续" retries that still failed (drives the retry hint).
         var failedRetries = 0
+        /// User cancelled the administrator password dialog once; do not ask again in this transaction.
+        var adminDeclined = false
     }
 
     /// Stages one item; when rename(2) reports EPERM/EACCES, asks the UI whether the user wants to
     /// grant Full Disk Access and retry (`.retry`) or skip the protected items (`.skip`).
+    /// Root-owned `.app` bundles cannot be fixed by FDA: ask for administrator authorization once.
     private func stageWithPermissionPrompt(staging: StagingKeeper, url: URL, txnID: String, historyID: String, store: LocalStore,
                                            gate: PermissionGateState,
-                                           onPermissionDenied: (@Sendable (Int) async -> PermissionDecision)?) async throws -> StagingTicket {
+                                           onPermissionDenied: (@Sendable (Int) async -> PermissionDecision)?,
+                                           adminMove: @escaping @Sendable (URL, URL) async -> Bool) async throws -> StagingTicket {
         while true {
             do {
                 let ticket = try await staging.stage(url: url, txnID: txnID, historyID: historyID, store: store)
@@ -151,9 +157,19 @@ public actor DeletionExecutor {
             } catch StagingError.permissionDenied(let message) {
                 // App bundles (`*.app`) in /Applications often belong to root or App Store and are
                 // protected by App Management; renaming them fails with EACCES even with Full Disk
-                // Access. Never loop the FDA prompt for those: report them as needing admin rights.
+                // Access. Never loop the FDA prompt for those: elevate with administrator rights.
                 if DeletionExecutor.isAppBundleTarget(url) {
-                    throw StagingError.adminRequired(message)
+                    guard !gate.adminDeclined else { throw StagingError.adminRequired(message) }
+                    do {
+                        let ticket = try await staging.stageWithAdminMove(url: url, txnID: txnID, historyID: historyID,
+                                                                          store: store, move: adminMove)
+                        gate.failedRetries = 0
+                        return ticket
+                    } catch let e as StagingError {
+                        gate.adminDeclined = true
+                        if case .adminRequired = e { throw e }
+                        throw StagingError.adminRequired(e.errorDescription ?? message)
+                    }
                 }
                 guard !gate.skipAll, let ask = onPermissionDenied else {
                     throw StagingError.permissionDenied(message)
@@ -348,6 +364,7 @@ public actor DeletionExecutor {
         var stagedBytes: Int64 = 0
         var stagedPaths = Set<String>()
         let permissionGate = PermissionGateState()
+        let elevator = adminMover
 
         stageLoop: for t in stageable {
             onUpdate(ExecutionUpdate(stage: .stage, message: "staging", targetName: t.name, targetState: .running))
@@ -390,7 +407,8 @@ public actor DeletionExecutor {
             let identityBefore = FileUtil.fileIdentity(url)
             do {
                 let ticket = try await stageWithPermissionPrompt(staging: staging, url: url, txnID: txnID, historyID: historyID, store: store,
-                                                                 gate: permissionGate, onPermissionDenied: onPermissionDenied)
+                                                                 gate: permissionGate, onPermissionDenied: onPermissionDenied,
+                                                                 adminMove: { src, dst in await elevator.move(from: src, to: dst) })
                 tickets.append(ticket)
                 stagedPaths.insert(url.standardizedFileURL.path)
                 stagedCount += 1
@@ -420,7 +438,7 @@ public actor DeletionExecutor {
                     skipped.append(BlockedItem(name: t.name, path: PathUtil.pretty(url), reason: .permissionDenied, detail: m))
                     outcome = "permissionDenied:\(m)"
                 case .adminRequired(let m):
-                    // Root-owned / App Store app bundles: FDA cannot help, skip without prompting.
+                    // Root-owned / App Store app bundles: administrator authorization declined.
                     skipped.append(BlockedItem(name: t.name, path: PathUtil.pretty(url), reason: .adminRequired, detail: m))
                     outcome = "adminRequired:\(m)"
                 case .renameFailed(let m):
@@ -703,6 +721,7 @@ public actor DeletionExecutor {
         var staged = 0
         var stagedPaths = Set<String>()
         let permissionGate = PermissionGateState()
+        let elevator = adminMover
         onUpdate(ExecutionUpdate(stage: .stage, message: "stage"))
         stageLoop: for t in stageable {
             let url = t.url.standardizedFileURL
@@ -727,7 +746,8 @@ public actor DeletionExecutor {
             let identityBefore = FileUtil.fileIdentity(url)
             do {
                 let ticket = try await stageWithPermissionPrompt(staging: staging, url: url, txnID: txnID, historyID: historyID, store: store,
-                                                                 gate: permissionGate, onPermissionDenied: onPermissionDenied)
+                                                                 gate: permissionGate, onPermissionDenied: onPermissionDenied,
+                                                                 adminMove: { src, dst in await elevator.move(from: src, to: dst) })
                 tickets.append(ticket)
                 stagedPaths.insert(url.standardizedFileURL.path)
                 staged += 1

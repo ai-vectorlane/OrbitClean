@@ -159,6 +159,33 @@ public actor StagingKeeper {
         return ticket
     }
 
+    /// Stage an item that the current user cannot move (root-owned `.app` bundle) by asking for
+    /// administrator authorization. `move` performs the privileged rename; ownership of the staged
+    /// copy is handed to the current user so commit/rollback can finish without further prompts.
+    public func stageWithAdminMove(url: URL, txnID: String, historyID: String, store: LocalStore,
+                                   move: @escaping @Sendable (URL, URL) async -> Bool) async throws -> StagingTicket {
+        let std = url.standardizedFileURL
+        guard FileUtil.exists(std) else { throw StagingError.notFound }
+        let targetDev = FileUtil.deviceID(std)
+        let txnDir = try txnDir(txnID, for: std)
+        guard let tDev = targetDev, FileUtil.deviceID(txnDir) == tDev else { throw StagingError.crossVolume }
+        let name = std.lastPathComponent
+        let stagedName = "\(UUID().uuidString.prefix(8))-\(name)"
+        let stagedURL = txnDir.appendingPathComponent(stagedName)
+        let identity = FileUtil.fileIdentity(std) ?? "unknown"
+        let size = FileUtil.allocatedSize(std)
+        let vol = FileUtil.volumeUUID(std)
+
+        let moved = await move(std, stagedURL)
+        guard moved, FileManager.default.fileExists(atPath: stagedURL.path) else {
+            throw StagingError.adminRequired("administrator authorization cancelled")
+        }
+        let ticket = StagingTicket(txnID: txnID, historyID: historyID, originalPath: std.path,
+                                   stagingPath: stagedURL.path, volumeID: vol, size: size, fileIdentity: identity)
+        try? await store.insertTicket(ticket)
+        return ticket
+    }
+
     /// Restore every staged ticket of a transaction back to its original path.
     public func rollback(txnID: String, store: LocalStore) async -> RollbackReport {
         var report = RollbackReport()

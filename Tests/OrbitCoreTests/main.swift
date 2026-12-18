@@ -735,7 +735,8 @@ private func testAppBundlePermissionSkipsAsAdminRequiredWithoutPrompt() async th
     let config = StagingConfig(supportDirectory: support, homeDirectory: fx.root)
     let store = try LocalStore(directory: support)
     let license = LicenseManager(directory: support, useKeychain: false, now: { Date() }, deviceIDProvider: { "SELF-TEST-ADMIN" })
-    let engine = try OrbitEngine(config: config, store: store, license: license)
+    let denyAdmin = DenyAdminMover()
+    let engine = try OrbitEngine(config: config, store: store, license: license, adminMover: denyAdmin)
     let policy = SafetyPolicy(rules: fx.rules, extraRoots: [fx.root.path])
     let fm = FileManager.default
 
@@ -793,6 +794,147 @@ func testDuplicateBundleIDAppsHaveUniqueIDs() async throws {
     try expectEqual(same, AppInventory.recordID(bundleID: "com.acme.app", url: URL(fileURLWithPath: "/Applications/Acme.app")), "identities normalize paths")
 }
 
+// MARK: - Administrator elevation for root-owned app bundles
+
+private final class DenyAdminMover: AdminMoving, @unchecked Sendable {
+    private let lock = NSLock()
+    private var callCount = 0
+    var calls: Int { lock.lock(); defer { lock.unlock() }; return callCount }
+    func move(from source: URL, to destination: URL) async -> Bool {
+        lock.lock(); callCount += 1; lock.unlock()
+        return false
+    }
+}
+
+/// Simulates the privileged rename performed by `AdminMover` (in tests the fixture is owned by us,
+/// so relaxing the parent directory lets the same rename succeed).
+private final class UnlockingAdminMover: AdminMoving, @unchecked Sendable {
+    let lockedParent: URL
+    private let lock = NSLock()
+    private var callCount = 0
+    var calls: Int { lock.lock(); defer { lock.unlock() }; return callCount }
+    init(lockedParent: URL) { self.lockedParent = lockedParent }
+    func move(from source: URL, to destination: URL) async -> Bool {
+        lock.lock(); callCount += 1; lock.unlock()
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: lockedParent.path)
+        return rename(source.path, destination.path) == 0
+    }
+}
+
+private func testAdminElevationStagesAndDeletesProtectedAppBundle() async throws {
+    let fx = try Fixture("admin-elevate")
+    let support = fx.root.appendingPathComponent("support", isDirectory: true)
+    try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+    let config = StagingConfig(supportDirectory: support, homeDirectory: fx.root)
+    let store = try LocalStore(directory: support)
+    let license = LicenseManager(directory: support, useKeychain: false, now: { Date() }, deviceIDProvider: { "SELF-TEST-ELEVATE" })
+    let fm = FileManager.default
+
+    let openDir = fx.root.appendingPathComponent("open", isDirectory: true)
+    let lockedDir = fx.root.appendingPathComponent("locked", isDirectory: true)
+    try fm.createDirectory(at: openDir, withIntermediateDirectories: true)
+    try fm.createDirectory(at: lockedDir, withIntermediateDirectories: true)
+    let okFile = openDir.appendingPathComponent("residue.plist")
+    try Data(count: 2048).write(to: okFile)
+
+    let fakeApp = lockedDir.appendingPathComponent("Protected.app", isDirectory: true)
+    try fm.createDirectory(at: fakeApp.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+    try Data(count: 1024).write(to: fakeApp.appendingPathComponent("Contents/Info.plist"))
+    try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: lockedDir.path)
+    defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: lockedDir.path) }
+
+    let mover = UnlockingAdminMover(lockedParent: lockedDir)
+    let engine = try OrbitEngine(config: config, store: store, license: license, adminMover: mover)
+    let policy = SafetyPolicy(rules: fx.rules, extraRoots: [fx.root.path])
+    let targets = [
+        RemovalTarget(name: "residue.plist", url: okFile, size: FileUtil.allocatedSize(okFile), category: .other),
+        RemovalTarget(name: "Protected.app", url: fakeApp, size: FileUtil.allocatedSize(fakeApp), category: .other)
+    ]
+    let report = try await engine.executeBatch(BatchRemovalRequest(kind: .uninstall, title: "Admin elevation test", targets: targets),
+                                               installed: [], policy: policy, onUpdate: { _ in })
+
+    try expectEqual(mover.calls, 1, "administrator move requested once for the protected app bundle")
+    try expectEqual(report.status, .committed, "transaction commits after administrator-authorized staging")
+    try expect(report.circuitTrigger == nil, "no circuit breaker for elevated staging")
+    try expect(report.blocked.isEmpty, "no adminRequired block once elevation succeeds")
+    try expect(!fm.fileExists(atPath: okFile.path), "accessible residue deleted")
+    try expect(!fm.fileExists(atPath: fakeApp.path), "protected app bundle removed after staged commit")
+}
+
+private func testAdminElevationDeclinedSkipsBundleOnly() async throws {
+    // Cancelling the administrator dialog behaves exactly like the previous adminRequired skip.
+    let fx = try Fixture("admin-declined")
+    let support = fx.root.appendingPathComponent("support", isDirectory: true)
+    try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+    let config = StagingConfig(supportDirectory: support, homeDirectory: fx.root)
+    let store = try LocalStore(directory: support)
+    let license = LicenseManager(directory: support, useKeychain: false, now: { Date() }, deviceIDProvider: { "SELF-TEST-DECLINE" })
+    let fm = FileManager.default
+    let lockedDir = fx.root.appendingPathComponent("locked", isDirectory: true)
+    try fm.createDirectory(at: lockedDir, withIntermediateDirectories: true)
+    let fakeApp = lockedDir.appendingPathComponent("Protected.app", isDirectory: true)
+    try fm.createDirectory(at: fakeApp, withIntermediateDirectories: true)
+    try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: lockedDir.path)
+    defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: lockedDir.path) }
+
+    let mover = DenyAdminMover()
+    let engine = try OrbitEngine(config: config, store: store, license: license, adminMover: mover)
+    let policy = SafetyPolicy(rules: fx.rules, extraRoots: [fx.root.path])
+    let report = try await engine.executeBatch(BatchRemovalRequest(kind: .uninstall, title: "Admin decline test",
+                                                                    targets: [RemovalTarget(name: "Protected.app", url: fakeApp,
+                                                                                            size: FileUtil.allocatedSize(fakeApp), category: .other)]),
+                                               installed: [], policy: policy, onUpdate: { _ in })
+    try expectEqual(mover.calls, 1, "one administrator prompt attempted")
+    try expect(fm.fileExists(atPath: fakeApp.path), "bundle kept in place after cancellation")
+    try expectEqual(report.blocked.filter { $0.reason == .adminRequired }.count, 1, "reported as adminRequired")
+    try expect(report.circuitTrigger == nil, "cancelled elevation never trips the circuit breaker")
+}
+
+// MARK: - Duplicate bundle ID shared residue
+
+private func testDuplicateBundleIDResidueIsShared() async throws {
+    let fx = try Fixture("dup-bid")
+    let fm = FileManager.default
+    let appAURL = fx.root.appendingPathComponent("Applications/WeChat.app", isDirectory: true)
+    let appBURL = fx.root.appendingPathComponent("Applications/WeChat 2.app", isDirectory: true)
+    try fm.createDirectory(at: appAURL.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+    try fm.createDirectory(at: appBURL.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+    let bid = "com.tencent.xinWeChat"
+    let appA = AppRecord(id: AppInventory.recordID(bundleID: bid, url: appAURL), displayName: "WeChat", bundleID: bid,
+                         bundleURL: appAURL, version: "1", bundleSize: 1000)
+    let appB = AppRecord(id: AppInventory.recordID(bundleID: bid, url: appBURL), displayName: "WeChat 2", bundleID: bid,
+                         bundleURL: appBURL, version: "1", bundleSize: 1000)
+    let container = fx.root.appendingPathComponent("Library/Containers/\(bid)", isDirectory: true)
+    try fm.createDirectory(at: container, withIntermediateDirectories: true)
+    let prefs = fx.path("Library/Preferences/\(bid).plist")
+    var index = ResidueIndex()
+    index.entries.append(makeEntry(url: container, name: bid, category: .containers, bundleID: bid))
+    index.entries.append(makeEntry(url: prefs, name: "\(bid).plist", category: .preferences))
+    let matcher = ResidueMatcher(rules: fx.rules)
+
+    // While both copies are installed, shared container/prefs must be locked as shared.
+    let both = matcher.match(app: appA, index: index, installed: [appA, appB], guardContext: context(fx, installed: [appA, appB]))
+    let appItem = try require(both.first(where: { $0.isMandatory }), "mandatory app item present")
+    try expect(!appItem.isShared, "the app bundle itself is not shared")
+    try expect(appItem.isSelected, "the app bundle stays selectable")
+    let sharedContainer = try require(both.first(where: { $0.url.path == container.path }), "container matched")
+    try expect(sharedContainer.isShared, "container shared while a duplicate bundle ID copy is installed")
+    try expect(!sharedContainer.isSelected, "shared container never preselected")
+    if case .denied(let reason) = sharedContainer.guardVerdict {
+        try expectEqual(reason, .sharedOwnership, "shared bundle-ID residue is denied as sharedOwnership")
+    } else {
+        throw TestFailure(message: "shared container must be denied", file: #file, line: #line)
+    }
+    let sharedPrefs = try require(both.first(where: { $0.url.path == prefs.path }), "prefs matched")
+    try expect(sharedPrefs.isShared && !sharedPrefs.isSelected, "prefs also shared")
+
+    // After the duplicate copy is gone, residue becomes exclusive and selectable again.
+    let single = matcher.match(app: appA, index: index, installed: [appA], guardContext: context(fx, installed: [appA]))
+    let soloContainer = try require(single.first(where: { $0.url.path == container.path }), "container matched for single copy")
+    try expect(!soloContainer.isShared, "single copy owns its residue")
+    try expect(soloContainer.isSelected, "single copy residue preselected")
+}
+
 // MARK: - Runner
 
 print("OrbitClean self-test")
@@ -816,6 +958,9 @@ await runCase("Permission-denied staging skips without circuit break") { try awa
 await runCase("Permission prompt retry continues and commits after grant") { try await testPermissionPromptRetryContinuesBatch() }
 await runCase("App bundle permission denial skips as adminRequired without FDA prompt") { try await testAppBundlePermissionSkipsAsAdminRequiredWithoutPrompt() }
 await runCase("Apps sharing a bundle ID keep unique list identities") { try await testDuplicateBundleIDAppsHaveUniqueIDs() }
+await runCase("Administrator elevation stages and removes a root-style app bundle") { try await testAdminElevationStagesAndDeletesProtectedAppBundle() }
+await runCase("Declined administrator authorization skips the app bundle only") { try await testAdminElevationDeclinedSkipsBundleOnly() }
+await runCase("Duplicate bundle-ID residue stays shared and unselectable") { try await testDuplicateBundleIDResidueIsShared() }
 
 // MARK: - History retention / clear guard / system config snapshot
 

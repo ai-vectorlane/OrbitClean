@@ -12,7 +12,7 @@
 ```bash
 cd OrbitClean
 
-# 1. 运行自测（20 组用例：匹配信号、护栏、暂存→回滚→提交、授权门禁、树图布局、端到端批量事务、历史保留与系统配置快照、权限不足跳过不熔断、授权后继续清理、应用包管理员权限不足不误触 FDA 提示、同 bundle ID 多副本列表标识唯一等）
+# 1. 运行自测（23 组用例：匹配信号、护栏、暂存→回滚→提交、授权门禁、树图布局、端到端批量事务、历史保留与系统配置快照、权限不足跳过不熔断、授权后继续清理、应用包管理员权限不足不误触 FDA 提示、同 bundle ID 多副本列表标识唯一与共享残留保护、管理员授权后暂存并移除 root 应用包等）
 swift run --disable-sandbox OrbitSelfTest
 
 # 2. 调试构建并直接启动
@@ -96,7 +96,8 @@ OC1.eyJ2IjoxLCJwbGFuIjoicHJvIiwiZGV2aWNlSWQiOiIqIiwiaXNzdWVkQXQiOjE3OTc1MDk0NzMs
 - **大文件 P1 项**：Quick Look 预览、iCloud 占位文件单独说明与占用中文件的实时检测（占用检测在删除确认与执行前复核阶段生效）、APFS 克隆差异说明未在列表中单独展示；「+ 添加位置」仍会写入默认扫描范围（需求中一次性自定义扫描不写入默认范围的行为未单独提供）。
 - **深度清理默认开关**：可在设置中关闭；关闭后仅处理用户级条目，不展示系统扩展。
 - **完全磁盘访问**：未授权时 Mail / Messages / 浏览器等受保护目录会被跳过并在大文件页给出提示；开启后需重启应用生效。打包脚本会把 `.app` 安装到 `/Applications/OrbitClean.app`，并让 `dist/OrbitClean.app` 成为指向它的符号链接——**请始终从 `/Applications/OrbitClean.app` 启动**：TCC 授权绑定具体的应用副本/签名，从其它副本（如构建目录里的旧拷贝、重命名后的拷贝）启动不会继承授权，会反复弹出权限提示。首次授权可在「隐私与安全性 › 完全磁盘访问权限」列表点「+」添加 `/Applications/OrbitClean.app`（或在应用内授权提示点「在访达中显示应用」后拖入列表）并打开开关；重新打包后若权限失效，在列表中重新关开一次即可。
-- **管理员权限不足（root 所有的应用包）**：部分应用（如 `/Applications/WPS Office.app` 属主为 `root:wheel`）无法直接移入暂存区，会按「权限不足」跳过并保留应用包；其用户级残留（Containers、偏好设置等）在获得完全磁盘访问后可正常清理。彻底移除这类应用需要管理员授权或特权 Helper（当前未内置）。
+- **管理员权限（root 所有的应用包）**：部分应用（如 `/Applications/WPS Office.app` 属主为 `root:wheel`）无法以当前用户直接移入暂存区；应用会弹出系统管理员密码框，授权后以管理员权限将其移入暂存区（并把暂存副本属主改为当前用户以便提交/回滚），取消则按「需要管理员权限」跳过并保留应用包。其用户级残留（Containers、偏好设置等）在获得完全磁盘访问后可正常清理。系统级 LaunchDaemons / 特权 Helper 仍需后续的 OrbitHelper。
+- **同一 bundle ID 的多个副本**：例如 `WeChat.app` 与 `WeChat 2.app` 共用 `com.tencent.xinWeChat`。列表用「bundleID@路径」区分两行；只要还有其他同 bundle ID 副本存在，其共享残留（Containers、偏好设置、缓存等）会被标记为「共享」且不可勾选删除，避免误删另一个副本的数据。
 - **菜单栏小组件**：设置中的开关仅持久化偏好，当前版本未实现 `MenuBarExtra` 面板。
 - **「检查更新」**：离线演示，返回「已是最新版本」提示，不访问网络。
-- **自测**：CLT 环境不含 XCTest，使用 `swift run --disable-sandbox OrbitSelfTest` 运行（当前 20 组用例全部通过）；完整 Xcode 环境同样可直接运行该自测目标。真机验收项（20 款应用残留 0 回归、10 类深度对象实机、重启回归、FR-SAFE-13 等）未在本环境验证。
+- **自测**：CLT 环境不含 XCTest，使用 `swift run --disable-sandbox OrbitSelfTest` 运行（当前 23 组用例全部通过）；完整 Xcode 环境同样可直接运行该自测目标。真机验收项（20 款应用残留 0 回归、10 类深度对象实机、重启回归、FR-SAFE-13 等）未在本环境验证。
