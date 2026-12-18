@@ -1,0 +1,12 @@
+{
+  "version": "1.3",
+  "extensions": {
+    "video": ["mov","mp4","m4v","mkv","avi","wmv","flv","webm","mpg","mpeg","ts"],
+    "image": ["png","jpg","jpeg","gif","heic","tiff","bmp","webp","psd","raw","svg"],
+    "audio": ["mp3","wav","aiff","flac","m4a","aac","ogg","caf"],
+    "archive": ["zip","rar","7z","tar","gz","bz2","xz","tgz"],
+    "installer": ["dmg","pkg","mpkg","xip","app"],
+    "diskImage": ["iso","img","sparseimage","sparsebundle","toast"],
+    "document": ["pdf","doc","docx","xls","xlsx","ppt","pptx","pages","numbers","key","txt","md","rtf","csv","sketch","fig","epub"]
+  }
+}

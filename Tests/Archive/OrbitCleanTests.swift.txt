@@ -1,0 +1,563 @@
+import Testing
+import Foundation
+import CryptoKit
+@testable import OrbitKit
+@testable import OrbitCore
+import OrbitUI
+
+// MARK: - Test helpers
+
+private final class ClockBox: @unchecked Sendable {
+    var date: Date
+    init(_ date: Date = Date(timeIntervalSince1970: 1_800_000_000)) { self.date = date }
+    func advance(days: Double) { date = date.addingTimeInterval(days * 86400) }
+}
+
+private func makeTempDir(_ label: String) throws -> URL {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("OrbitCleanTests-\(label)-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+}
+
+private func makeApp(bundleID: String = "com.acme.notes", name: String = "Acme Notes") -> AppRecord {
+    AppRecord(id: "com.acme.notes", displayName: name, bundleID: bundleID,
+              bundleURL: URL(fileURLWithPath: "/Applications/Acme Notes.app"), version: "1.0",
+              bundleSize: 120_000_000)
+}
+
+private final class Fixture {
+    let root: URL
+    let rules: RulePack
+
+    init(_ label: String = "fx") throws {
+        root = try makeTempDir(label)
+        rules = try RulePackLoader.load()
+    }
+
+    deinit { try? FileManager.default.removeItem(at: root) }
+
+    func path(_ relative: String) -> URL {
+        let u = root.appendingPathComponent(relative)
+        if !FileManager.default.fileExists(atPath: u.path) {
+            try? FileManager.default.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+            FileManager.default.createFile(atPath: u.path, contents: Data("x".utf8))
+        }
+        return u
+    }
+}
+
+private func makeEntry(url: URL, name: String, kind: IndexEntry.Kind = .library, category: FileCategory = .appSupport,
+                       bundleID: String? = nil, label: String? = nil, programPath: String? = nil,
+                       deepKind: DeepObjectKind? = nil, isSystemScoped: Bool = false, requiresAuth: Bool = false) -> IndexEntry {
+    IndexEntry(kind: kind, url: url, name: name, category: category, size: 1024, modifiedAt: nil, isDirectory: false,
+               requiresAuth: requiresAuth, isSystemScoped: isSystemScoped, bundleID: bundleID, launchLabel: label,
+               programPath: programPath, runtimeAction: .none, deepKind: deepKind, isRegistrationOnly: false,
+               isCurrentSaver: false, receiptID: nil, receiptFiles: [], teamID: nil, isSharedCandidate: false, noteKey: nil)
+}
+
+// MARK: - Rule pack
+
+@Suite("Rule pack")
+struct RulePackTests {
+    @Test func rulesLoadAndCoverCoreSignals() throws {
+        let rules = try RulePackLoader.load()
+        #expect(!rules.libraryPaths.isEmpty)
+        #expect(rules.weights.count >= 18)
+        #expect(rules.weight(for: .exactBundleID) >= 0.90)
+        #expect(rules.weight(for: .agentProgramPath) >= 0.90)
+        #expect(rules.weight(for: .nameToken) < 0.70)
+        #expect(!rules.protectedPaths.isEmpty)
+        #expect(rules.defaultScanRoots.contains("~/Library/Caches"))
+    }
+}
+
+// MARK: - Residue matching
+
+@Suite("Residue matching")
+struct ResidueMatcherTests {
+    private func context(_ fx: Fixture, installed: [AppRecord], extra: Set<String> = []) -> GuardContext {
+        let policy = SafetyPolicy(rules: fx.rules, extraRoots: [fx.root.path])
+        return GuardContext(installedApps: installed, policy: policy, openPaths: [], planScoped: extra, deepCleanEnabled: true)
+    }
+
+    @Test func wordBoundaryIgnoresShortAndPartialTokens() {
+        #expect(ResidueMatcher.nameMatchesWordBoundary("AcmeNotes Helper", appName: "Acme Notes"))
+        #expect(ResidueMatcher.nameMatchesWordBoundary("com.acme-notes.helper.plist", appName: "Acme Notes"))
+        #expect(!ResidueMatcher.nameMatchesWordBoundary("Notesy", appName: "Acme Notes"))
+        #expect(!ResidueMatcher.nameMatchesWordBoundary("Orbit", appName: "Or")) // tokens < 4 chars never match
+        #expect(Confidence(score: 0.65) == .low)
+        #expect(Confidence(score: 0.90) == .high)
+        #expect(Confidence(score: 0.70) == .medium)
+        #expect(Confidence(score: 0.89) == .medium)
+    }
+
+    @Test func exactBundleIDContainerAndLaunchAgentSignals() throws {
+        let fx = try Fixture("match")
+        let app = makeApp()
+        var index = ResidueIndex()
+
+        let container = fx.path("Library/Containers/com.acme.notes")
+        try FileManager.default.removeItem(at: container)
+        try FileManager.default.createDirectory(at: container, withIntermediateDirectories: true)
+        index.entries.append(makeEntry(url: container, name: "com.acme.notes", category: .containers, bundleID: "com.acme.notes"))
+
+        let prefs = fx.path("Library/Preferences/com.acme.notes.plist")
+        index.entries.append(makeEntry(url: prefs, name: "com.acme.notes.plist", category: .preferences))
+
+        let cache = fx.path("Library/Caches/com.acme.notes")
+        index.entries.append(makeEntry(url: cache, name: "com.acme.notes", category: .caches))
+
+        let agent = fx.path("Library/LaunchAgents/com.acme.notes.helper.plist")
+        index.entries.append(makeEntry(url: agent, name: "com.acme.notes.helper.plist", kind: .launchd, category: .launchAgents,
+                                       label: "com.acme.notes.helper",
+                                       programPath: "/Applications/Acme Notes.app/Contents/MacOS/helper"))
+
+        // Unrelated file that merely shares a common token "notes".
+        let unrelated = fx.path("Library/Application Support/OtherNotes/db.sqlite")
+        index.entries.append(makeEntry(url: unrelated, name: "OtherNotes", category: .appSupport))
+
+        let matcher = ResidueMatcher(rules: fx.rules)
+        let items = matcher.match(app: app, index: index, installed: [app], guardContext: context(fx, installed: [app]))
+
+        let appItem = try #require(items.first(where: { $0.isMandatory }))
+        #expect(appItem.category == .application)
+        #expect(appItem.confidence == .high)
+        #expect(appItem.isSelected)
+
+        func item(_ url: URL) -> ResidueItem? { items.first(where: { $0.url.standardizedFileURL.path == url.standardizedFileURL.path }) }
+
+        let c = try #require(item(container))
+        #expect(c.signals.contains(.containerMapping) || c.signals.contains(.exactBundleID))
+        #expect(c.score >= 0.98)
+        #expect(c.confidence == .high)
+        #expect(c.isSelected)
+
+        let p = try #require(item(prefs))
+        #expect(p.signals.contains(.exactBundleID))
+        #expect(abs(p.score - 1.0) < 0.0001)
+        #expect(p.isSelected)
+
+        let cc = try #require(item(cache))
+        #expect(cc.confidence == .high)
+
+        let a = try #require(item(agent))
+        #expect(a.signals.contains(.agentLabelMatches) || a.signals.contains(.agentProgramPath))
+        #expect(a.confidence == .high)
+
+        let u = try #require(item(unrelated))
+        #expect(u.confidence == .low)
+        #expect(!u.isSelected) // low-confidence matches must never be pre-selected
+    }
+
+    @Test func sharedHostFolderIsMarkedSharedAndSkipped() throws {
+        let fx = try Fixture("shared")
+        let rules = fx.rules
+        let host = try #require(rules.sharedHostPaths.first)
+        let appA = AppRecord(id: "a", displayName: "Alpha", bundleID: "com.vendor.alpha",
+                             bundleURL: URL(fileURLWithPath: "/Applications/Alpha.app"), version: "1", bundleSize: 1)
+        let appB = AppRecord(id: "b", displayName: "Alpha Helper", bundleID: "com.vendor.alpha.helper",
+                             bundleURL: URL(fileURLWithPath: "/Applications/Alpha Helper.app"), version: "1", bundleSize: 1)
+        let vendorPath = host + "/com.vendor.alpha.helper"
+        let policy = SafetyPolicy(rules: rules, extraRoots: [fx.root.path])
+        #expect(policy.sharedCheck(path: vendorPath, installedApps: [appA, appB], app: appA),
+                "a vendor folder claimed by two installed apps must be treated as shared")
+
+        var index = ResidueIndex()
+        index.entries.append(makeEntry(url: URL(fileURLWithPath: vendorPath), name: "com.vendor.alpha.helper", category: .appSupport))
+        let ctx = GuardContext(installedApps: [appA, appB], policy: policy, openPaths: [], planScoped: [], deepCleanEnabled: true)
+        let items = ResidueMatcher(rules: rules).match(app: appA, index: index, installed: [appA, appB], guardContext: ctx)
+        let it = try #require(items.first(where: { $0.url.path == vendorPath }))
+        #expect(it.isShared)
+        #expect(!it.isSelected)
+        if case .denied(let reason) = it.guardVerdict {
+            #expect(reason == .sharedOwnership || reason == .outsideAllowedRoots, "unexpected reason \(reason)")
+        }
+    }
+}
+
+// MARK: - Safety policy
+
+@Suite("Safety policy and crash guard")
+struct SafetyPolicyTests {
+    @Test func rejectsSymlinkLeafSystemPathsAndWhitelist() throws {
+        let fx = try Fixture("safety")
+        let kept = fx.path("keep/important.txt")
+        let policy = SafetyPolicy(rules: fx.rules, whitelist: [kept.deletingLastPathComponent().path],
+                                  extraRoots: [fx.root.path])
+        let normal = fx.path("targets/data.bin")
+        try policy.validate(normal)
+
+        // Leaf symlink is rejected, even when its target is inside an allowed root.
+        let link = fx.root.appendingPathComponent("targets/link.bin")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: normal)
+        do { try policy.validate(link); Issue.record("symlink leaf should be rejected") } catch let err as SafetyError {
+            if case .symlinkRejected = err {} else { Issue.record("expected symlinkRejected, got \(err)") }
+        }
+
+        // Symlinked parent must not allow escaping the allowed roots.
+        let outside = try makeTempDir("outside")
+        defer { try? FileManager.default.removeItem(at: outside) }
+        let target = outside.appendingPathComponent("evil.txt")
+        FileManager.default.createFile(atPath: target.path, contents: Data())
+        let parentLink = fx.root.appendingPathComponent("targets/escape")
+        try FileManager.default.createSymbolicLink(at: parentLink, withDestinationURL: outside)
+        do { try policy.validate(parentLink.appendingPathComponent("evil.txt")); Issue.record("symlink parent escape should be rejected") } catch {}
+
+        // Hard blocked system paths.
+        for p in ["/System/Library/CoreServices/Finder.app", "/usr/bin/ls", "/bin/sh", "/Library/Apple/System", "/Library/Extensions"] {
+            #expect(policy.isHardBlocked(p), "\(p) must be hard blocked")
+        }
+        #expect(policy.isHardBlocked(NSHomeDirectory() + "/Library/Keychains/login.keychain-db"))
+        #expect(policy.isHardBlocked(NSHomeDirectory() + "/Library/Mobile Documents/com~apple~CloudDocs/x"))
+        // Paths inside another app bundle are rejected.
+        #expect(policy.isInsideForeignBundle("/Applications/Other.app/Contents/MacOS/Other"))
+        #expect(!policy.isInsideForeignBundle("/Applications/Other.app"))
+
+        // Whitelisted path throws.
+        do { try policy.validate(kept); Issue.record("whitelisted path should throw") } catch let err as SafetyError {
+            if case .whitelisted = err {} else { Issue.record("expected whitelisted, got \(err)") }
+        }
+        // Outside allowed roots.
+        do { try policy.validate(outside.appendingPathComponent("evil.txt")); Issue.record("outside path should throw") } catch let err as SafetyError {
+            if case .outsideAllowedRoots = err {} else { Issue.record("expected outsideAllowedRoots, got \(err)") }
+        }
+        // Plan-scoped exact path is accepted even when outside the default roots.
+        let scoped = outside.appendingPathComponent("evil.txt")
+        try policy.validate(scoped, planScoped: [scoped.path])
+    }
+
+    @Test func crashGuardDeniesAppleIdentifiersAndProtectsInUseItems() throws {
+        let fx = try Fixture("guard")
+        let policy = SafetyPolicy(rules: fx.rules, extraRoots: [fx.root.path])
+        let appleApp = AppRecord(id: "com.apple.Safari", displayName: "Safari", bundleID: "com.apple.Safari",
+                                 bundleURL: URL(fileURLWithPath: "/Applications/Safari.app"), version: "1", bundleSize: 1)
+        let guardRail = CrashGuard(rules: fx.rules)
+        let ctx = GuardContext(installedApps: [appleApp], policy: policy, openPaths: [], planScoped: [], deepCleanEnabled: true)
+        let item = ResidueItem(url: fx.path("Library/Caches/com.apple.Safari"), category: .caches, size: 1,
+                               signals: [.exactBundleID], bundleID: "com.apple.Safari", score: 1.0)
+        let verdict = guardRail.verdict(for: item, app: appleApp, context: ctx)
+        if case .denied = verdict {} else { Issue.record("Apple component must be denied, got \(verdict)") }
+
+        // A live process image blocks its file from being staged.
+        let inUse = fx.path("Library/Caches/com.acme.notes/live.db")
+        let openCtx = GuardContext(installedApps: [makeApp()], policy: policy, openPaths: [inUse.standardizedFileURL.path],
+                                   planScoped: [], deepCleanEnabled: true)
+        let liveItem = ResidueItem(url: inUse, category: .caches, size: 1, signals: [.exactBundleID], bundleID: "com.acme.notes", score: 1.0)
+        let liveVerdict = guardRail.verdict(for: liveItem, app: makeApp(), context: openCtx)
+        if case .denied = liveVerdict {} else { Issue.record("in-use file must be denied, got \(liveVerdict)") }
+    }
+}
+
+// MARK: - Staging transaction
+
+@Suite("Staging transaction")
+struct StagingKeeperTests {
+    private func makeKeeper(_ fx: Fixture) throws -> (StagingKeeper, LocalStore, URL) {
+        let support = fx.root.appendingPathComponent("support", isDirectory: true)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        let store = try LocalStore(directory: support)
+        let policy = SafetyPolicy(rules: fx.rules, extraRoots: [fx.root.path])
+        let config = StagingConfig(supportDirectory: support, homeDirectory: fx.root)
+        return (StagingKeeper(config: config, policy: policy), store, support)
+    }
+
+    @Test func stageRollbackRestoresOriginalContentAndCommitDeletesPermanently() async throws {
+        let fx = try Fixture("staging")
+        let (keeper, store, _) = try makeKeeper(fx)
+        let fm = FileManager.default
+        let file = fx.root.appendingPathComponent("targets/notes.txt")
+        try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("precious payload".utf8).write(to: file)
+
+        // Stage = atomic rename into the 0700 staging directory; original disappears.
+        let ticket = try await keeper.stage(url: file, txnID: "txn-A", historyID: "h-A", store: store)
+        #expect(!fm.fileExists(atPath: file.path))
+        #expect(fm.fileExists(atPath: ticket.stagingPath))
+        #expect(ticket.originalPath == file.standardizedFileURL.path)
+        let dirAttrs = try fm.attributesOfItem(atPath: URL(fileURLWithPath: ticket.stagingPath).deletingLastPathComponent().path)
+        #expect(((dirAttrs[.posixPermissions] as? Int) ?? 0) & 0o777 == 0o700)
+
+        // Rollback restores the exact path and content.
+        let report = await keeper.rollback(txnID: "txn-A", store: store)
+        #expect(report.restoredCount == 1)
+        #expect(report.failedCount == 0)
+        #expect(fm.fileExists(atPath: file.path))
+        #expect(try String(contentsOf: file, encoding: .utf8) == "precious payload")
+
+        // Rollback never overwrites a new file created at the original path.
+        _ = try await keeper.stage(url: file, txnID: "txn-B", historyID: "h-B", store: store)
+        try Data("new file".utf8).write(to: file)
+        let report2 = await keeper.rollback(txnID: "txn-B", store: store)
+        #expect(report2.restoredCount == 1)
+        #expect(report2.conflicts == [file.standardizedFileURL.path])
+        let restored = file.deletingLastPathComponent().appendingPathComponent("notes (restored).txt")
+        #expect(fm.fileExists(atPath: restored.path))
+        #expect(try String(contentsOf: restored, encoding: .utf8) == "precious payload")
+        #expect(try String(contentsOf: file, encoding: .utf8) == "new file")
+
+        // Commit deletes staged content permanently.
+        let t3 = try await keeper.stage(url: file, txnID: "txn-C", historyID: "h-C", store: store)
+        let res = await keeper.commit(txnID: "txn-C", store: store)
+        #expect(res.deleted == 1)
+        #expect(res.failed.isEmpty)
+        #expect(res.bytes > 0)
+        #expect(!fm.fileExists(atPath: t3.stagingPath))
+        #expect(!fm.fileExists(atPath: file.path))
+        #expect(fm.fileExists(atPath: restored.path), "untouched files remain")
+
+        let tickets = try await store.tickets(txnID: "txn-C")
+        #expect(tickets.first?.state == "committed")
+        #expect(tickets.count == 1)
+    }
+
+    @Test func stagingMissingFileThrowsNotFound() async throws {
+        let fx = try Fixture("staging-missing")
+        let (keeper, store, _) = try makeKeeper(fx)
+        let missing = fx.root.appendingPathComponent("targets/nope.bin")
+        do {
+            _ = try await keeper.stage(url: missing, txnID: "txn-M", historyID: "h-M", store: store)
+            Issue.record("expected staging failure")
+        } catch let err as StagingError {
+            if case .notFound = err {} else { Issue.record("expected notFound, got \(err)") }
+        }
+    }
+
+    @Test func transactionLockIsExclusiveAndReleasedOnUnlock() throws {
+        let fx = try Fixture("lock")
+        let dir = fx.root.appendingPathComponent("support")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let a = try TransactionLock(directory: dir)
+        let b = try TransactionLock(directory: dir)
+        #expect(a.tryLock())
+        #expect(!b.tryLock(), "second transaction must be rejected while the first holds the lock")
+        a.unlock()
+        #expect(b.tryLock())
+        b.unlock()
+    }
+}
+
+// MARK: - Licensing
+
+@Suite("Licensing")
+struct LicenseManagerTests {
+    private func makeManager(_ dir: URL, clock: ClockBox) -> LicenseManager {
+        LicenseManager(directory: dir, useKeychain: false, now: { clock.date }, deviceIDProvider: { "TEST-DEVICE" })
+    }
+
+    @Test func trialStartsAutomaticallyAndExpiresAfterFifteenDays() async throws {
+        let dir = try makeTempDir("license-trial")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let clock = ClockBox()
+        let mgr = makeManager(dir, clock: clock)
+        let start = await mgr.loadOrStart()
+        let expectedExpiry = Date(timeIntervalSince1970: clock.date.timeIntervalSince1970 + LicenseManager.trialSeconds)
+        #expect(start.state == .trial(remainingDays: 15, expiresAt: expectedExpiry))
+        #expect(start.state.canExecute)
+
+        clock.advance(days: 14)
+        let day14 = await mgr.refresh()
+        if case .trial(let days, _) = day14.state { #expect(days == 1) } else { Issue.record("expected trial, got \(day14.state)") }
+        #expect(day14.state.canExecute)
+
+        clock.advance(days: 2) // day 16
+        let expired = await mgr.refresh()
+        #expect(!expired.state.canExecute)
+        if case .expired = expired.state {} else { Issue.record("expected expired, got \(expired.state)") }
+    }
+
+    @Test func clockRollbackIsDetectedAndDoesNotExtendTrial() async throws {
+        let dir = try makeTempDir("license-clock")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let clock = ClockBox()
+        let mgr = makeManager(dir, clock: clock)
+        _ = await mgr.loadOrStart()
+        clock.advance(days: 10)
+        let day10 = await mgr.refresh()
+        // User winds the system clock back 5 days: maxSeenAt is monotonic, so no extra trial time is granted and the anomaly is flagged.
+        clock.advance(days: -5)
+        let rolled = await mgr.refresh()
+        #expect(rolled.clockAnomaly)
+        if case .trial(let daysBefore, _) = day10.state, case .trial(let daysAfter, _) = rolled.state {
+            #expect(daysAfter <= daysBefore, "rolling the clock back must not increase remaining trial days")
+        } else { Issue.record("expected trial states") }
+
+        // Tampering with license.json invalidates the envelope and falls back to a fresh local state.
+        let file = dir.appendingPathComponent("license.json")
+        var raw = try Data(contentsOf: file)
+        raw.append(contentsOf: Data("tampered".utf8))
+        try raw.write(to: file)
+        let mgr2 = makeManager(dir, clock: clock)
+        let afterTamper = await mgr2.loadOrStart()
+        #expect(afterTamper.deviceID == "TEST-DEVICE")
+    }
+
+    @Test func offlineActivationWithDemoCodeAndRejectingBadCodes() async throws {
+        let dir = try makeTempDir("license-activate")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let clock = ClockBox()
+        let mgr = makeManager(dir, clock: clock)
+        _ = await mgr.loadOrStart()
+
+        // Bad codes are rejected.
+        for bad in ["", "garbage", "OC1.bm90LWpzb24=.AAAA", "OC1.eyJ2IjoxfQ.invalid"] {
+            do { _ = try await mgr.activate(code: bad); Issue.record("code should be rejected: \(bad)") } catch {}
+        }
+
+        // Demo code carries deviceId "*" and is accepted on any device; license survives restart and expiry window.
+        let snap = try await mgr.activate(code: LicenseManager.demoActivationCode)
+        #expect(snap.state == .licensed(plan: "pro"))
+        #expect(snap.state.canExecute)
+
+        clock.advance(days: 400)
+        let still = await mgr.refresh()
+        #expect(still.state == .licensed(plan: "pro"))
+
+        let mgr2 = makeManager(dir, clock: clock)
+        let reloaded = await mgr2.loadOrStart()
+        #expect(reloaded.state == .licensed(plan: "pro"))
+    }
+
+    @Test func deviceBoundCodeIsRejectedOnOtherDevice() async throws {
+        // Build a device-bound envelope with a locally generated key pair and check that only the matching device
+        // accepts it.
+        let priv = Curve25519.Signing.PrivateKey()
+        let pubB64 = priv.publicKey.rawRepresentation.base64EncodedString()
+        let payload = #"{"v":1,"plan":"pro","deviceId":"DEVICE-A","issuedAt":1800000000}"#
+        let code = "OC1." + Data(payload.utf8).base64EncodedString() + "." + (try priv.signature(for: Data(payload.utf8))).base64EncodedString()
+
+        let dirA = try makeTempDir("license-devA"); defer { try? FileManager.default.removeItem(at: dirA) }
+        let dirB = try makeTempDir("license-devB"); defer { try? FileManager.default.removeItem(at: dirB) }
+        let clock = ClockBox()
+        let mgrA = LicenseManager(directory: dirA, useKeychain: false, now: { clock.date },
+                                  activationPublicKeyBase64: pubB64, deviceIDProvider: { "DEVICE-A" })
+        _ = await mgrA.loadOrStart()
+        let ok = try await mgrA.activate(code: code)
+        #expect(ok.state == .licensed(plan: "pro"))
+
+        let mgrB = LicenseManager(directory: dirB, useKeychain: false, now: { clock.date },
+                                  activationPublicKeyBase64: pubB64, deviceIDProvider: { "DEVICE-B" })
+        _ = await mgrB.loadOrStart()
+        do {
+            _ = try await mgrB.activate(code: code)
+            Issue.record("device-bound code must be rejected on a different device")
+        } catch {}
+    }
+
+    @Test func activationPublicKeyMatchesDemoCode() throws {
+        // Ensures the bundled public key verifies the bundled demo code (catches accidental key/code drift).
+        let parts = LicenseManager.demoActivationCode.split(separator: ".")
+        #expect(parts.count == 3)
+        let payload = Data(base64Encoded: String(parts[1])) ?? Data()
+        let sig = Data(base64Encoded: String(parts[2])) ?? Data()
+        let key = try Curve25519.Signing.PublicKey(rawRepresentation: Data(base64Encoded: LicenseManager.activationPublicKeyBase64)!)
+        #expect(key.isValidSignature(sig, for: payload))
+    }
+}
+
+// MARK: - Large files & classification
+
+@Suite("Large files")
+struct LargeFileTests {
+    @Test func classifierMapsCommonTypesAndInstaller() throws {
+        let rules = try RulePackLoader.load()
+        let c = FileClassifier(rules: rules)
+        #expect(c.kind(for: URL(fileURLWithPath: "/tmp/a.dmg")) == .installer)
+        #expect(c.kind(for: URL(fileURLWithPath: "/tmp/a.pkg")) == .installer)
+        #expect(c.kind(for: URL(fileURLWithPath: "/tmp/a.zip")) == .archive)
+        #expect(c.kind(for: URL(fileURLWithPath: "/tmp/a.mp4")) == .video)
+        #expect(c.kind(for: URL(fileURLWithPath: "/tmp/a.png")) == .image)
+        #expect(c.kind(for: URL(fileURLWithPath: "/tmp/a.pdf")) == .document)
+    }
+
+    @Test func scannerFindsOnlyFilesAboveThresholdAndSkipsWhitelist() async throws {
+        let fx = try Fixture("scanner")
+        let rules = try RulePackLoader.load()
+        let scanner = LargeFileScanner(rules: rules)
+        let root = fx.root.appendingPathComponent("scanroot")
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("sub"), withIntermediateDirectories: true)
+        let big = root.appendingPathComponent("sub/big.bin")
+        try Data(count: 3 * 1_048_576).write(to: big)
+        let small = root.appendingPathComponent("small.bin")
+        try Data(count: 4096).write(to: small)
+        let cacheDir = root.appendingPathComponent("Caches", isDirectory: true)
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        let cached = cacheDir.appendingPathComponent("blob.dat")
+        try Data(count: 2 * 1_048_576).write(to: cached)
+
+        func collect(roots: [URL], whitelist: [String]) async -> LargeFileScanResult {
+            var final = LargeFileScanResult()
+            for await ev in scanner.scan(roots: roots, threshold: 1_048_576, whitelist: whitelist) {
+                if case .finished(let r) = ev { final = r }
+            }
+            return final
+        }
+        let result = await collect(roots: [root], whitelist: [])
+        let names = Set(result.files.map { $0.name })
+        #expect(names.contains("big.bin"))
+        #expect(names.contains("blob.dat"))
+        #expect(!names.contains("small.bin"))
+        let blob = try #require(result.files.first(where: { $0.name == "blob.dat" }))
+        #expect(blob.tags.contains(.rebuildable))
+        #expect(blob.size > 1_048_576)
+
+        // Whitelisting a root hides everything below it.
+        let wlResult = await collect(roots: [root], whitelist: [cacheDir.path])
+        #expect(!wlResult.files.contains(where: { $0.name == "blob.dat" }))
+        #expect(result.scannedCount >= 3)
+    }
+}
+
+// MARK: - Formatting
+
+@Suite("Formatting")
+struct FormattingTests {
+    @Test func byteFormat() {
+        #expect(ByteFormat.size(0) == "0 B")
+        #expect(ByteFormat.size(512) == "512 B")
+        #expect(ByteFormat.size(1_500) == "1.5 KB")
+        #expect(ByteFormat.size(2 * 1_048_576) == "2.0 MB")
+        #expect(ByteFormat.size(3_000_000_000) == "2.8 GB")
+        #expect(ByteFormat.decimalGB(0) == "0 GB")
+        #expect(ByteFormat.decimalGB(17_500_000_000) == "17.5 GB")
+        #expect(ByteFormat.compact(7_300_000_000) == "7.3 GB")
+    }
+}
+
+// MARK: - Treemap layout
+
+@Suite("Treemap layout")
+struct TreemapLayoutTests {
+    private func file(_ name: String, _ size: Int64, kind: FileKind = .archive) -> LargeFile {
+        LargeFile(name: name, url: URL(fileURLWithPath: "/tmp/\(name)"), size: size, logicalSize: size,
+                  kind: kind, modifiedAt: nil, accessedAt: nil, tags: [], isDeletable: true, isAppBundle: false,
+                  volumeID: "v", fileIdentity: name, parentPath: "~/Downloads")
+    }
+
+    @Test func tilesFillBoundsWithoutOverlapAndAreaIsProportional() {
+        let files = [file("a.bin", 500), file("b.bin", 250), file("c.bin", 150), file("d.bin", 100)]
+        let bounds = CGRect(x: 0, y: 0, width: 800, height: 400)
+        let tiles = TreemapLayout.layout(files: files, in: bounds)
+        #expect(tiles.count == 4)
+        let total = 1000.0
+        for t in tiles {
+            #expect(t.rect.minX >= -0.01)
+            #expect(t.rect.minY >= -0.01)
+            #expect(t.rect.maxX <= bounds.width + 0.01)
+            #expect(t.rect.maxY <= bounds.height + 0.01)
+            let expected = bounds.width * bounds.height * CGFloat(Double(t.file.size) / total)
+            #expect(abs(Double(t.rect.width * t.rect.height) - Double(expected)) <= Double(expected) * 0.15)
+        }
+        for i in 0..<tiles.count {
+            for j in (i + 1)..<tiles.count {
+                let overlap = tiles[i].rect.insetBy(dx: 0.5, dy: 0.5).intersects(tiles[j].rect.insetBy(dx: 0.5, dy: 0.5))
+                #expect(!overlap, "tiles \(tiles[i].file.name) and \(tiles[j].file.name) overlap")
+            }
+        }
+    }
+
+    @Test func emptyInputAndZeroSizes() {
+        #expect(TreemapLayout.layout(files: [], in: CGRect(x: 0, y: 0, width: 100, height: 100)).isEmpty)
+        let tiles = TreemapLayout.layout(files: [file("empty.bin", 0)], in: CGRect(x: 0, y: 0, width: 100, height: 100))
+        #expect(tiles.count == 1)
+    }
+}

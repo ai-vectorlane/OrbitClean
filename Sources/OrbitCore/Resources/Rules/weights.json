@@ -1,0 +1,10 @@
+{
+  "version": "1.3",
+  "weights": {
+    "receiptMatch": 1.00, "exactBundleID": 1.00, "launchLabel": 0.95, "bundleIDPrefix": 0.90,
+    "containerMapping": 0.98, "groupId": 0.92, "nameToken": 0.65, "vendorMatch": 0.55,
+    "helperName": 0.85, "pluginInfoBundleID": 0.99, "agentProgramPath": 1.00, "agentLabelMatches": 0.95,
+    "teamIDMatch": 0.90, "receiptFileOwnership": 0.95, "loginItemReference": 0.98,
+    "saverBundleID": 0.99, "pluginkitRegistration": 0.90
+  }
+}

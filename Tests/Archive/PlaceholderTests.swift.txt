@@ -1,0 +1,9 @@
+import Testing
+@testable import OrbitCore
+
+@Suite("Core info")
+struct CoreInfoTests {
+    @Test func versionIsExposed() {
+        #expect(!OrbitCoreInfo.version.isEmpty)
+    }
+}

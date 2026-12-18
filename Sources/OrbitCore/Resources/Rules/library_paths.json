@@ -1,0 +1,22 @@
+{
+  "version": "1.3",
+  "paths": [
+    {"id":"appSupport","category":"appSupport","userPath":"~/Library/Application Support","systemPath":"/Library/Application Support","requiresAuth":false,"namePolicy":"bundleID","maxDepth":1},
+    {"id":"appSupportSystem","category":"appSupport","systemPath":"/Library/Application Support","requiresAuth":true,"namePolicy":"bundleID","maxDepth":1},
+    {"id":"caches","category":"caches","userPath":"~/Library/Caches","systemPath":"/Library/Caches","requiresAuth":false,"namePolicy":"bundleID","maxDepth":1},
+    {"id":"cachesSystem","category":"caches","systemPath":"/Library/Caches","requiresAuth":true,"namePolicy":"bundleID","maxDepth":1},
+    {"id":"preferences","category":"preferences","userPath":"~/Library/Preferences","systemPath":"/Library/Preferences","requiresAuth":false,"namePolicy":"plistName","maxDepth":1},
+    {"id":"preferencesSystem","category":"preferences","systemPath":"/Library/Preferences","requiresAuth":true,"namePolicy":"plistName","maxDepth":1},
+    {"id":"containers","category":"containers","userPath":"~/Library/Containers","requiresAuth":false,"namePolicy":"bundleID","maxDepth":1},
+    {"id":"groupContainers","category":"groupContainers","userPath":"~/Library/Group Containers","requiresAuth":false,"namePolicy":"groupId","maxDepth":1},
+    {"id":"savedState","category":"savedState","userPath":"~/Library/Saved Application State","requiresAuth":false,"namePolicy":"bundleID","maxDepth":1},
+    {"id":"logs","category":"logs","userPath":"~/Library/Logs","systemPath":"/Library/Logs","requiresAuth":false,"namePolicy":"bundleID","maxDepth":1},
+    {"id":"httpStorages","category":"httpStorages","userPath":"~/Library/HTTPStorages","requiresAuth":false,"namePolicy":"bundleID","maxDepth":1},
+    {"id":"webKit","category":"webKit","userPath":"~/Library/WebKit","requiresAuth":false,"namePolicy":"bundleID","maxDepth":1},
+    {"id":"cookies","category":"cookies","userPath":"~/Library/Cookies","requiresAuth":false,"namePolicy":"bundleID","maxDepth":1},
+    {"id":"launchAgents","category":"launchAgents","userPath":"~/Library/LaunchAgents","systemPath":"/Library/LaunchAgents","requiresAuth":false,"namePolicy":"launchd","maxDepth":1},
+    {"id":"launchAgentsSystem","category":"launchAgents","systemPath":"/Library/LaunchAgents","requiresAuth":true,"namePolicy":"launchd","maxDepth":1},
+    {"id":"launchDaemons","category":"launchDaemons","systemPath":"/Library/LaunchDaemons","requiresAuth":true,"namePolicy":"launchd","maxDepth":1},
+    {"id":"privilegedHelpers","category":"privilegedHelpers","systemPath":"/Library/PrivilegedHelperTools","requiresAuth":true,"namePolicy":"helper","maxDepth":1}
+  ]
+}

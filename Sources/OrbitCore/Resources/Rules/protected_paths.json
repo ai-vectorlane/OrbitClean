@@ -1,0 +1,19 @@
+{
+  "version": "1.3",
+  "hardBlocked": [
+    "/System", "/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/libexec",
+    "/etc", "/var/db", "/private/var/db", "/Library/Apple", "/Library/Extensions",
+    "/Library/SystemExtensions", "/Library/StagedExtensions", "/Library/Frameworks",
+    "/Library/Keychains", "/System/Library", "/private/var/folders",
+    "/Library/Application Support/com.apple.TCC",
+    "~/Library/Keychains", "~/Library/CloudStorage", "~/Library/Mobile Documents"
+  ],
+  "allowedRoots": ["~/Library", "/Library", "/Applications"],
+  "sharedHostPaths": [
+    "/Library/Application Support", "/Library/Frameworks", "/Library/QuickLook",
+    "/Library/Spotlight", "/Library/Audio/Plug-Ins", "/Library/PreferencePanes"
+  ],
+  "protectedBundlePrefixes": ["com.apple."],
+  "systemAppNames": ["Safari","Finder","Mail","Messages","Maps","Photos","FaceTime","Calendar","Contacts","Reminders","Notes","TV","Music","Podcasts","App Store","System Settings","System Preferences","Preview","TextEdit","Terminal","Activity Monitor","Disk Utility","Console","Calculator","Clock","Weather","Stocks","Books","Home","Shortcuts","Freeform","Font Book","Keychain Access","Migration Assistant","Boot Camp Assistant","Automator","Script Editor","Photo Booth","Image Capture","Voice Memos","Chess","Stickies","Mission Control","Time Machine","Xcode"],
+  "defaultScanRoots": ["~/Downloads","~/Desktop","~/Documents","~/Movies","~/Music","~/Pictures","~/Library/Caches","/Applications","/Users/Shared"]
+}
