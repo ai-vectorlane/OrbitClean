@@ -45,6 +45,31 @@ public struct OrphanScanner: Sendable {
         }
     }
 
+    /// OrbitClean's own settings, caches and database must never be offered as orphan residue.
+    public static func isOwnData(owner: String, path: String) -> Bool {
+        if let own = Bundle.main.bundleIdentifier, !own.isEmpty, owner == own { return true }
+        let home = NSHomeDirectory()
+        let ownPaths = [
+            home + "/Library/Application Support/OrbitClean",
+            home + "/Library/Application Support/cn.orbitclean.app",
+            home + "/Library/Caches/cn.orbitclean.app",
+            home + "/Library/Caches/OrbitClean",
+            home + "/Library/Caches/OrbitCleanSelfTest",
+            home + "/Library/Preferences/cn.orbitclean.app.plist",
+            home + "/Library/Preferences/OrbitClean.plist",
+            home + "/Library/HTTPStorages/cn.orbitclean.app",
+            home + "/Library/HTTPStorages/OrbitClean",
+            home + "/Library/WebKit/cn.orbitclean.app",
+            home + "/Library/WebKit/OrbitClean",
+            home + "/Library/Saved Application State/cn.orbitclean.app.savedState",
+            home + "/Library/Saved Application State/OrbitClean.savedState",
+            home + "/Library/Containers/cn.orbitclean.app",
+            home + "/Library/Group Containers/cn.orbitclean.app"
+        ]
+        let normalized = path.replacingOccurrences(of: " (restored)", with: "")
+        return ownPaths.contains { normalized == $0 || normalized.hasPrefix($0 + "/") }
+    }
+
     static func inferAppName(from ownerID: String) -> String {
         let parts = ownerID.split(separator: ".").map(String.init)
         let generic: Set<String> = ["app","helper","desktop","mac","macos","client","agent","daemon","extension","ext","pro","lite","vpn","service","ui","ios","osx","electron","bundle","beta","dev"]
@@ -85,6 +110,7 @@ public struct OrphanScanner: Sendable {
             if entry.kind == .library && entry.category == .preferences && !entry.name.hasSuffix(".plist") { continue }
             if entry.kind == .library && entry.category == .launchAgents { continue }
             guard let owner = Self.ownerID(for: entry) else { continue }
+            if Self.isOwnData(owner: owner, path: path) { continue }
             if owner.hasPrefix("com.apple.") || owner.hasPrefix("org.cups.") { continue }
             if installedBundleIDs.contains(owner) { continue }
             if isAttributed(owner, to: installed) { continue }

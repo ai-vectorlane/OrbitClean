@@ -1188,6 +1188,27 @@ private func testRestoredSuffixNormalization() throws {
     try expectEqual(OrphanScanner.ownerID(for: plist), "com.demo.helper", "restored plist normalized")
 }
 
+private func testSelfDataAndSelfQuitProtection() async throws {
+    let rules = try RulePackLoader.load()
+    let policy = SafetyPolicy(rules: rules)
+    let ctx = GuardContext(installedApps: [], policy: policy, openPaths: [], planScoped: [], deepCleanEnabled: true)
+    let home = NSHomeDirectory()
+    let prefsPath = home + "/Library/Preferences/cn.orbitclean.app.plist"
+    let supportPath = home + "/Library/Application Support/OrbitClean"
+    var index = ResidueIndex()
+    index.entries.append(makeEntry(url: URL(fileURLWithPath: prefsPath), name: "cn.orbitclean.app.plist", category: .preferences))
+    index.entries.append(makeEntry(url: URL(fileURLWithPath: supportPath), name: "OrbitClean", category: .appSupport))
+    let found = OrphanScanner(rules: rules).scan(index: index, installed: [], guardContext: ctx)
+    try expect(!found.contains { $0.url.path == prefsPath }, "OrbitClean preferences must never be offered as orphan")
+    try expect(!found.contains { $0.url.path == supportPath }, "OrbitClean data must never be offered as orphan")
+    try expect(OrphanScanner.isOwnData(owner: "cn.orbitclean.app", path: prefsPath), "own data detected by owner")
+    // Self-quit guard: own pid, own bundle ID and own /Applications path must all be rejected.
+    try expect(AppQuitter.isSelfProcess(pid: getpid(), bundleID: nil, bundlePath: nil), "own pid protected")
+    try expect(AppQuitter.isSelfProcess(pid: 1, bundleID: "cn.orbitclean.app", bundlePath: nil), "own bundle ID protected")
+    try expect(AppQuitter.isSelfProcess(pid: 1, bundleID: nil, bundlePath: "/Applications/OrbitClean.app"), "own app path protected")
+    try expect(!AppQuitter.isSelfProcess(pid: 1, bundleID: "com.vendor.helper", bundlePath: "/Applications/Other.app"), "other apps still eligible")
+}
+
 // MARK: - Runner
 
 print("OrbitClean self-test")
@@ -1221,6 +1242,7 @@ await runCase("Commit falls back to administrator removal for root-owned staged 
 await runCase("Failed commit keeps ticket staged for later administrator retry") { try await testFailedCommitKeepsTicketForLaterAdminRetry() }
 await runCase("Interrupted recovery restores items and closes inProgress history") { try await testInterruptedRecoveryRestoresAndClosesHistory() }
 await runCase("Restored rollback conflict suffix maps back to original bundle ID") { try testRestoredSuffixNormalization() }
+await runCase("OrbitClean own data is never an orphan and delete never quits itself") { try await testSelfDataAndSelfQuitProtection() }
 
 // MARK: - History retention / clear guard / system config snapshot
 

@@ -73,11 +73,34 @@ public enum AppQuitter {
     /// (e.g. `com.vendor.app.healthagent`) and engines launched from the app's
     /// Application Support folder. Helper processes keep running in the background even
     /// after the main bundle is deleted, unless they are terminated explicitly.
+    /// Pure self-check so it can be regression-tested without touching real processes.
+    nonisolated public static func isSelfProcess(pid: pid_t, bundleID: String?, bundlePath: String?) -> Bool {
+        if pid == ProcessInfo.processInfo.processIdentifier { return true }
+        if let bid = bundleID {
+            if bid == "cn.orbitclean.app" { return true }
+            if let own = Bundle.main.bundleIdentifier, !own.isEmpty, bid == own { return true }
+        }
+        if let p = bundlePath {
+            let std = URL(fileURLWithPath: p).standardizedFileURL.path
+            if std == Bundle.main.bundleURL.standardizedFileURL.path { return true }
+            if std == "/Applications/OrbitClean.app" || std.hasPrefix("/Applications/OrbitClean.app/") { return true }
+        }
+        return false
+    }
+
+    /// OrbitClean must never terminate itself. If an orphan entry happens to match our own
+    /// bundle ID or data path, skipping it prevents the whole app from quitting mid-delete.
+    static func isOwnProcess(_ ra: NSRunningApplication) -> Bool {
+        isSelfProcess(pid: ra.processIdentifier, bundleID: ra.bundleIdentifier,
+                      bundlePath: ra.bundleURL?.standardizedFileURL.path)
+    }
+
     static func relatedApps(bundleID appBundleID: String?, bundlePath: String?, extraBundleIDs: [String] = []) -> [NSRunningApplication] {
         let appPath = bundlePath.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
         let bid = appBundleID?.lowercased()
         let extra = extraBundleIDs.map { $0.lowercased() }.filter { !$0.isEmpty }
         return NSWorkspace.shared.runningApplications.filter { ra in
+            if isOwnProcess(ra) { return false }
             if let raBid = ra.bundleIdentifier?.lowercased(), !raBid.isEmpty {
                 if let bid, !bid.isEmpty, raBid == bid || raBid.hasPrefix(bid + ".") { return true }
                 if extra.contains(where: { raBid == $0 || raBid.hasPrefix($0 + ".") }) { return true }
@@ -132,6 +155,7 @@ public enum AppQuitter {
     public static func quitRelated(bundleIDs: [String], paths: [String]) async {
         let bids = bundleIDs.filter { !$0.isEmpty }
         let running = NSWorkspace.shared.runningApplications.filter { ra in
+            if isOwnProcess(ra) { return false }
             if let raBid = ra.bundleIdentifier?.lowercased(), !raBid.isEmpty,
                bids.contains(where: { let b = $0.lowercased(); return raBid == b || raBid.hasPrefix(b + ".") }) {
                 return true
@@ -618,7 +642,15 @@ public final class AppModel {
     public var canExecute: Bool { license.state.canExecute }
 
     public var filteredApps: [AppRecord] {
-        var list = apps
+        // Keep OrbitClean in `apps` so its own data is never treated as an orphan or residue,
+        // but never show it in the uninstall list (it cannot uninstall itself).
+        let selfPath = Bundle.main.bundleURL.standardizedFileURL.path
+        let selfBundleID = Bundle.main.bundleIdentifier
+        var list = apps.filter { app in
+            if app.bundleURL.standardizedFileURL.path == selfPath { return false }
+            if let sid = selfBundleID, app.bundleID == sid { return false }
+            return true
+        }
         switch appFilter {
         case .all: break
         case .unused:

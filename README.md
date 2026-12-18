@@ -12,7 +12,7 @@
 ```bash
 cd OrbitClean
 
-# 1. 运行自测（29 组用例：匹配信号、护栏、暂存→回滚→提交、授权门禁、树图布局、端到端批量事务、历史保留与系统配置快照、权限不足跳过不熔断、授权后继续清理、应用包管理员权限不足不误触 FDA 提示、同 bundle ID 多副本列表标识唯一与共享残留保护、管理员授权后暂存并移除 root 应用包、卸载校验仅覆盖本次勾选目标（未勾选残留不误熔断）、同 bundle ID 副本彻底卸载、管理员授权清理系统级残留、root 所有暂存项提交时管理员兜底删除与失败保留重试、中断恢复后关闭 inProgress 历史等）
+# 1. 运行自测（31 组用例：匹配信号、护栏、暂存→回滚→提交、授权门禁、树图布局、端到端批量事务、历史保留与系统配置快照、权限不足跳过不熔断、授权后继续清理、应用包管理员权限不足不误触 FDA 提示、同 bundle ID 多副本列表标识唯一与共享残留保护、管理员授权后暂存并移除 root 应用包、卸载校验仅覆盖本次勾选目标（未勾选残留不误熔断）、同 bundle ID 副本彻底卸载、管理员授权清理系统级残留、root 所有暂存项提交时管理员兜底删除与失败保留重试、中断恢复后关闭 inProgress 历史、自身数据永不作为孤立残留且彻底删除不会退出自身等）
 swift run --disable-sandbox OrbitSelfTest
 
 # 2. 调试构建并直接启动
@@ -100,4 +100,4 @@ OC1.eyJ2IjoxLCJwbGFuIjoicHJvIiwiZGV2aWNlSWQiOiIqIiwiaXNzdWVkQXQiOjE3OTc1MDk0NzMs
 - **同一 bundle ID 的多个副本**：例如 `WeChat.app` 与 `WeChat 2.app` 共用 `com.tencent.xinWeChat`。列表用「bundleID@路径」区分两行；这些残留按该 bundle ID 归属正常勾选并彻底删除，确保卸载删干净（注意：同一 bundle ID 的另一个副本也会用到这些容器/偏好设置，删除后其数据一并清除）；仅当其他同 bundle ID 副本仍存在时跳过按 bundle ID 生效的 `tccutil reset`，避免连带清掉另一个副本的隐私授权。真正跨应用共享的宿主目录（如厂商公共目录、多应用共用的收据文件）仍保持「共享」不可删除。
 - **菜单栏小组件**：设置中的开关仅持久化偏好，当前版本未实现 `MenuBarExtra` 面板。
 - **「检查更新」**：离线演示，返回「已是最新版本」提示，不访问网络。
-- **自测**：CLT 环境不含 XCTest，使用 `swift run --disable-sandbox OrbitSelfTest` 运行（当前 29 组用例全部通过）；完整 Xcode 环境同样可直接运行该自测目标。真机验收项（20 款应用残留 0 回归、10 类深度对象实机、重启回归、FR-SAFE-13 等）未在本环境验证。
+- **自测**：CLT 环境不含 XCTest，使用 `swift run --disable-sandbox OrbitSelfTest` 运行（当前 31 组用例全部通过）；完整 Xcode 环境同样可直接运行该自测目标。真机验收项（20 款应用残留 0 回归、10 类深度对象实机、重启回归、FR-SAFE-13 等）未在本环境验证。
